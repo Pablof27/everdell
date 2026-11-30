@@ -1,12 +1,21 @@
 // A Bot that searches with MCTS on K determinizations of the hidden
 // information and plays the most visited move (MCTS_V and AZ).
 import { GameState } from "../model/gameState";
-import { GameInput } from "../model/types";
+import { CardName, EventName, GameInput, GameInputType } from "../model/types";
 import { Rng, random, withRng } from "../model/random";
 import { Bot } from "./bot";
-import { determinize, inferKnownOpponentCards } from "./determinize";
+import {
+  GiftedCardRecord,
+  determinize,
+  inferKnownOpponentCards,
+} from "./determinize";
 import { encodeStateRaw } from "./encodeState";
-import { runIsMcts } from "./ismcts";
+import {
+  IsNode,
+  moveSignature,
+  runIsMcts,
+  viewerObservationKey,
+} from "./ismcts";
 import { Evaluator, MctsNode, runMcts, sampleIndex, visitPolicy } from "./mcts";
 import { EverdellSearchGame, SEARCH_MAX_PER_INPUT } from "./everdellGame";
 
@@ -89,6 +98,9 @@ export class MctsBot implements Bot {
   private readonly ismcts: boolean;
   private readonly maxPerInput: number;
   private prevRoots: MctsNode<GameState, GameInput>[] = [];
+  private prevIsChildren: Map<string, IsNode>[] = [];
+  private giftedHistory: GiftedCardRecord[] = [];
+  private lastSeenLogLen = 0;
 
   constructor({
     name = "MCTS",
@@ -156,15 +168,101 @@ export class MctsBot implements Bot {
     return undefined;
   }
 
+  private findReusableIsNode(
+    gameState: GameState,
+    viewerId: string,
+    seat: number,
+    targetObs: Uint8Array
+  ): IsNode | undefined {
+    const obsKey = viewerObservationKey(gameState, viewerId);
+    for (let i = 0; i < this.prevIsChildren.length; i++) {
+      const cand = this.prevIsChildren[i].get(obsKey);
+      if (
+        cand &&
+        cand.player === seat &&
+        cand.anchorRaw !== null &&
+        sameUint8(cand.anchorRaw, targetObs)
+      ) {
+        return cand;
+      }
+    }
+    return undefined;
+  }
+
+  private syncLogAndRecordGift(gameState: GameState, chosen?: GameInput): void {
+    const logLen = gameState.getGameLog()?.length ?? 0;
+    if (logLen < this.lastSeenLogLen) {
+      this.giftedHistory = [];
+    }
+    this.lastSeenLogLen = logLen;
+    if (!chosen || chosen.inputType !== GameInputType.SELECT_CARDS) {
+      return;
+    }
+    const me = gameState.activePlayerId;
+    if (
+      chosen.cardContext === CardName.TEACHER &&
+      gameState.players.length === 2
+    ) {
+      const opp = gameState.players.find((p) => p.playerId !== me);
+      if (!opp) {
+        return;
+      }
+      const remaining = (chosen.cardOptions as CardName[]).slice();
+      chosen.clientOptions.selectedCards.forEach((kept) => {
+        const idx = remaining.indexOf(kept);
+        if (idx !== -1) {
+          remaining.splice(idx, 1);
+        }
+      });
+      if (remaining.length > 0) {
+        this.giftedHistory.push({
+          afterLogLen: logLen,
+          oppId: opp.playerId,
+          cards: remaining,
+        });
+      }
+    } else if (
+      (chosen.cardContext === CardName.POST_OFFICE ||
+        chosen.eventContext === EventName.SPECIAL_MASQUERADE_INVITATIONS) &&
+      chosen.prevInput?.inputType === GameInputType.SELECT_PLAYER &&
+      chosen.prevInput.clientOptions.selectedPlayer &&
+      chosen.clientOptions.selectedCards.length > 0
+    ) {
+      this.giftedHistory.push({
+        afterLogLen: logLen,
+        oppId: chosen.prevInput.clientOptions.selectedPlayer,
+        cards: chosen.clientOptions.selectedCards.slice(),
+      });
+    }
+  }
+
   chooseMove(gameState: GameState, legalMoves: GameInput[]): GameInput {
     if (legalMoves.length === 0) {
       throw new Error("No legal moves to choose from");
     }
     if (legalMoves.length === 1) {
+      if (this.reuseTree && this.prevIsChildren.length > 0) {
+        const me = gameState.activePlayerId;
+        const seat = gameState.players.findIndex((p) => p.playerId === me);
+        if (seat >= 0) {
+          const cand = this.findReusableIsNode(
+            gameState,
+            me,
+            seat,
+            encodeStateRaw(gameState, seat)
+          );
+          const nextMap = cand?.edges.get(moveSignature(legalMoves[0]))
+            ?.childrenByObs;
+          this.prevIsChildren = nextMap ? [nextMap] : [];
+        }
+      }
+      this.syncLogAndRecordGift(gameState, legalMoves[0]);
       return legalMoves[0];
     }
     const search = this.search(gameState, legalMoves);
-    return legalMoves[pickMove(search, 0, this.rng)];
+    const chosen = legalMoves[pickMove(search, 0, this.rng)];
+    this.syncLogAndRecordGift(gameState, chosen);
+    return chosen;
   }
 
   /**
@@ -195,11 +293,26 @@ export class MctsBot implements Bot {
     let selectedIdx = 0;
     let reusedTrees = 0;
 
-    // Infer publicly known opponent cards once per search from the game log.
-    const beliefs = inferKnownOpponentCards(gameState, me);
+    // Infer publicly known + viewer-gifted opponent cards once per search.
+    this.syncLogAndRecordGift(gameState);
+    const beliefs = inferKnownOpponentCards(gameState, me, this.giftedHistory);
 
     if (ismcts) {
       const totalSims = simulations * Math.max(1, determinizations);
+      const numWorlds = Math.max(2, determinizations);
+      const reusableIsNode =
+        this.reuseTree && this.prevIsChildren.length > 0 && player >= 0
+          ? this.findReusableIsNode(
+              gameState,
+              me,
+              player,
+              encodeStateRaw(gameState, player)
+            )
+          : undefined;
+      if (reusableIsNode) {
+        reusedTrees = 1;
+      }
+      let nextIsChildren: Map<string, IsNode>[] = [];
       withRng(this.rng, () => {
         const result = runIsMcts(
           gameState,
@@ -213,6 +326,8 @@ export class MctsBot implements Bot {
           {
             viewerPlayerId: me,
             simulations: totalSims,
+            numWorlds,
+            reuseIsNode: reusableIsNode,
             cPuct: this.cPuct,
             fpuValue: this.fpuValue,
             fpuReduction: this.fpuReduction,
@@ -224,6 +339,7 @@ export class MctsBot implements Bot {
             rootActions: legalMoves,
           }
         );
+        nextIsChildren = result.rootChildrenByObs;
         keys = result.keys;
         player = result.player;
         selectedIdx = result.selectedIdx;
@@ -242,6 +358,7 @@ export class MctsBot implements Bot {
         });
       });
       this.prevRoots = [];
+      this.prevIsChildren = this.reuseTree ? nextIsChildren : [];
       return {
         moves: legalMoves,
         keys,
@@ -249,12 +366,14 @@ export class MctsBot implements Bot {
         improvedPolicy,
         selectedIdx,
         gumbel,
-        reusedTrees: 0,
+        reusedTrees,
         moveValues: visits.map((n, i) => (n > 0 ? valueSums[i] / n : null)),
         rootValue,
         player,
       };
     }
+
+    this.prevIsChildren = [];
 
     const targetObs =
       this.reuseTree && this.prevRoots.length > 0 && player >= 0

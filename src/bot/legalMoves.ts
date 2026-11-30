@@ -559,17 +559,27 @@ function getPendingInputMoves(
         clientOptions: { selectedCards },
       }));
     }
-    case GameInputType.SELECT_PLAYED_CARDS:
-      return pickSubsets(
-        pending.cardOptions,
+    case GameInputType.SELECT_PLAYED_CARDS: {
+      const sacrificing = isSacrificePlayedCardsMove(pending);
+      const ordered = pending.cardOptions.slice().sort((a, b) => {
+        const va = playedCardRetentionValue(a.cardName, a.resources);
+        const vb = playedCardRetentionValue(b.cardName, b.resources);
+        return sacrificing ? va - vb : vb - va;
+      });
+      return pickGuidedSubsets(
+        ordered,
         pending.minToSelect,
         pending.maxToSelect,
+        () => true,
         maxPerInput,
-        rng
+        rng,
+        (opt) =>
+          `${opt.cardOwnerId}:${opt.cardName}:${opt.usedForCritter ? 1 : 0}`
       ).map((selectedCards) => ({
         ...pending,
         clientOptions: { selectedCards },
       }));
+    }
     case GameInputType.DISCARD_CARDS: {
       const hand = player.getCardsInHand();
       let minCards = pending.minCards;
@@ -698,6 +708,42 @@ function canTriggerLocation(
     inputType: GameInputType.PLACE_WORKER,
     clientOptions: { location },
   });
+}
+
+export function isSacrificePlayedCardsMove(move: {
+  cardContext?: CardName;
+  eventContext?: EventName;
+}): boolean {
+  return (
+    move.cardContext === CardName.RUINS ||
+    move.cardContext === CardName.UNIVERSITY ||
+    move.cardContext === CardName.AIR_BALLOON ||
+    move.cardContext === CardName.MAGICIAN ||
+    move.eventContext === EventName.SPECIAL_CROAK_WART_CURE ||
+    move.eventContext === EventName.SPECIAL_CAPTURE_OF_THE_ACORN_THIEVES ||
+    move.eventContext === EventName.SPECIAL_RIVER_RACE
+  );
+}
+
+function playedCardRetentionValue(
+  cardName: CardName,
+  stored?: Partial<Record<ResourceType, number>>
+): number {
+  const card = Card.fromName(cardName);
+  let v = card.baseVP;
+  if (card.cardType === CardType.PROSPERITY) {
+    v += 3;
+  } else if (card.cardType === CardType.GOVERNANCE) {
+    v += 1.5;
+  }
+  if (stored) {
+    Object.values(stored).forEach((n) => {
+      if (n) {
+        v += n;
+      }
+    });
+  }
+  return v;
 }
 
 // Fast heuristic value of keeping/acquiring a card, used only to order options

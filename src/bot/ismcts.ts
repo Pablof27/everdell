@@ -3,7 +3,8 @@
 // at the root (Danihelka et al., 2022), and viewer-observation chance branching so
 // deck-revealing plays average Q over many sampled worlds without strategy fusion.
 import { GameState } from "../model/gameState";
-import { GameInput, GameInputType } from "../model/types";
+import { CardName, GameInput, GameInputType } from "../model/types";
+import { encodeStateRaw } from "./encodeState";
 import {
   Evaluator,
   MctsNode,
@@ -14,16 +15,20 @@ import {
   normalizePriors,
   sampleDirichlet,
   sampleGumbel,
+  selectGumbelCandidates,
 } from "./mcts";
 
 type WorldNodeCache = {
+  obsHash: number;
+  raw: Uint8Array | null;
+  values: number[];
   legal: GameInput[];
   edges: IsEdge[];
   priors: number[];
   nextStates: (GameState | null | "INVALID")[];
 };
 
-type IsEdge = {
+export type IsEdge = {
   sig: string;
   key: string | null;
   N: number;
@@ -32,8 +37,9 @@ type IsEdge = {
   childrenByObs: Map<string, IsNode>;
 };
 
-class IsNode {
+export class IsNode {
   readonly player: number;
+  anchorRaw: Uint8Array | null = null;
   N = 0;
   readonly W: number[];
   valueSum: number[];
@@ -57,6 +63,45 @@ class IsNode {
   meanValue(seat: number): number {
     return this.valueCount > 0 ? this.valueSum[seat] / this.valueCount : 0;
   }
+}
+
+export function clearIsTreeWorldCaches(node: IsNode): void {
+  const stack: IsNode[] = [node];
+  const seen = new Set<IsNode>();
+  while (stack.length > 0) {
+    const cur = stack.pop()!;
+    if (seen.has(cur)) {
+      continue;
+    }
+    seen.add(cur);
+    cur.worldCache.clear();
+    cur.edges.forEach((edge) => {
+      edge.childrenByObs.forEach((child) => stack.push(child));
+    });
+  }
+}
+
+function hashObsBytes(raw: Uint8Array): number {
+  let h1 = 0x811c9dc5;
+  let h2 = 0x01000193;
+  for (let i = 0; i < raw.length; i++) {
+    const b = raw[i];
+    h1 = Math.imul(h1 ^ b, 0x01000193);
+    h2 = Math.imul(h2 ^ (b + i), 0x85ebca6b);
+  }
+  return (h1 >>> 0) * 2097152 + ((h2 >>> 0) & 0x1fffff);
+}
+
+function sameObsBytes(a: Uint8Array, b: Uint8Array): boolean {
+  if (a.length !== b.length) {
+    return false;
+  }
+  for (let i = 0; i < a.length; i++) {
+    if (a[i] !== b[i]) {
+      return false;
+    }
+  }
+  return true;
 }
 
 export function moveSignature(move: GameInput): string {
@@ -87,18 +132,52 @@ export function moveSignature(move: GameInput): string {
   }
 }
 
-// Coarse information-set transition key: merges worlds that differ by random
-// deck refills or opponent hands into a single shared IsNode (using N_avail
-// inside the node to handle world-dependent legal moves, Cowling et al. 2012),
-// preventing the tree from shattering into depth-1 leaves on Meadow refills.
-function viewerObservationKey(state: GameState): string {
+// Information-set transition key: merges worlds that differ only by opponent
+// hidden cards or random Meadow refills into a shared IsNode (using N_avail
+// inside the node, Cowling et al. 2012), while splitting when `viewerPlayerId`
+// directly observes revealed deck/discard cards (eg. Postal Pigeon, Teacher,
+// Cemetery) so distinct viewer information sets never mix FPU or edge Q-values.
+export function viewerObservationKey(
+  state: GameState,
+  viewerPlayerId: string
+): string {
   if (state.isGameOver()) {
     return "TERM";
   }
   const pending = state.pendingGameInputs[0];
-  return pending
-    ? `${state.activePlayerId}|${pending.inputType}`
-    : `${state.activePlayerId}|MAIN`;
+  if (!pending) {
+    return `${state.activePlayerId}|MAIN`;
+  }
+  if (state.activePlayerId !== viewerPlayerId) {
+    return `${state.activePlayerId}|${pending.inputType}`;
+  }
+  const ctx =
+    pending.cardContext ??
+    pending.locationContext ??
+    pending.eventContext ??
+    "";
+  if (
+    pending.inputType === GameInputType.SELECT_CARDS &&
+    pending.prevInputType !== GameInputType.PREPARE_FOR_SEASON &&
+    pending.cardOptions.length <= 6
+  ) {
+    const revealed = (pending.cardOptions as CardName[])
+      .slice()
+      .sort()
+      .join(",");
+    return `${state.activePlayerId}|SC:${ctx}:${revealed}`;
+  }
+  if (
+    pending.inputType === GameInputType.SELECT_CARDS_WITH_SOURCE &&
+    pending.cardOptions.length <= 6
+  ) {
+    const revealed = pending.cardOptions
+      .map((o) => (o === "FROM_DECK" ? "DECK" : `${o.source}:${o.card}`))
+      .sort()
+      .join(",");
+    return `${state.activePlayerId}|SCS:${ctx}:${revealed}`;
+  }
+  return `${state.activePlayerId}|${pending.inputType}:${ctx}`;
 }
 
 export type IsMctsOptions = Omit<
@@ -107,6 +186,11 @@ export type IsMctsOptions = Omit<
 > & {
   viewerPlayerId: string;
   numWorlds?: number;
+  reuseIsNode?: IsNode;
+};
+
+export type IsMctsResult = MctsResult<GameInput, GameState> & {
+  rootChildrenByObs: Map<string, IsNode>[];
 };
 
 export function runIsMcts(
@@ -115,9 +199,9 @@ export function runIsMcts(
   makeGame: (s: GameState) => SearchGame<GameState, GameInput>,
   evaluator: Evaluator<GameState, GameInput>,
   opts: IsMctsOptions
-): MctsResult<GameInput, GameState> {
+): IsMctsResult {
   const {
-    viewerPlayerId: _viewerPlayerId,
+    viewerPlayerId,
     simulations,
     numWorlds = 4,
     cPuct,
@@ -132,6 +216,7 @@ export function runIsMcts(
     gumbelCScale = 0.1,
     rng,
     rootActions,
+    reuseIsNode,
   } = opts;
 
   const baseGame = makeGame(rootState);
@@ -191,6 +276,22 @@ export function runIsMcts(
     for (let i = 0; i < numPlayers; i++) {
       rootMirror.W[i] += rootMirror.value[i];
     }
+    if (
+      reuseIsNode &&
+      reuseIsNode.player === rootMirror.player &&
+      actions.length > 0
+    ) {
+      clearIsTreeWorldCaches(reuseIsNode);
+      actions.forEach((act, i) => {
+        const prevEdge = reuseIsNode.edges.get(moveSignature(act));
+        if (!prevEdge) {
+          return;
+        }
+        prevEdge.childrenByObs.forEach((child, obs) => {
+          rootChildrenByObs[i].set(obs, child);
+        });
+      });
+    }
   } else {
     rootMirror.N = 1;
     for (let i = 0; i < numPlayers; i++) {
@@ -242,7 +343,11 @@ export function runIsMcts(
     return best;
   };
 
-  const initialDeckLengths = worlds.map((w) => w.deck.length);
+  const canShareViewerLegal =
+    !rootState.gameOptions.pearlbrook &&
+    !rootState.gameOptions.newleaf?.visitors &&
+    !rootState.gameOptions.newleaf?.station;
+
   const ensureWorldCache = (
     node: IsNode,
     wIdx: number,
@@ -253,18 +358,26 @@ export function runIsMcts(
     if (existing) {
       return { cache: existing, evalValues: null };
     }
-    // When the searching viewer is to move and no hidden deck draw has occurred in
-    // this world yet, the viewer's observation and legal actions match any other
-    // un-drawn world that already evaluated `node`: share priors & values without
-    // spending another NN evaluation!
-    if (
-      node.player === rootMirror.player &&
-      s.deck.length === initialDeckLengths[wIdx]
-    ) {
+    let viewerRaw: Uint8Array | null = null;
+    let obsHash = 0;
+    if (canShareViewerLegal && node.player === rootMirror.player) {
+      viewerRaw = encodeStateRaw(s, node.player);
+      if (node.anchorRaw === null) {
+        node.anchorRaw = viewerRaw;
+      }
+      obsHash = hashObsBytes(viewerRaw);
       let foundShared: WorldNodeCache | null = null;
-      node.worldCache.forEach((otherCache, otherW) => {
-        if (!foundShared && s.deck.length === initialDeckLengths[otherW]) {
+      node.worldCache.forEach((otherCache) => {
+        if (
+          !foundShared &&
+          otherCache.obsHash === obsHash &&
+          otherCache.raw !== null &&
+          sameObsBytes(otherCache.raw, viewerRaw!)
+        ) {
           foundShared = {
+            obsHash,
+            raw: otherCache.raw,
+            values: otherCache.values,
             legal: otherCache.legal,
             edges: otherCache.edges,
             priors: otherCache.priors,
@@ -273,8 +386,10 @@ export function runIsMcts(
         }
       });
       if (foundShared) {
-        node.worldCache.set(wIdx, foundShared);
-        return { cache: foundShared, evalValues: null };
+        const shared: WorldNodeCache = foundShared;
+        node.addValueEstimate(shared.values);
+        node.worldCache.set(wIdx, shared);
+        return { cache: shared, evalValues: shared.values };
       }
     }
     const legal = game.legalActions(s);
@@ -282,6 +397,9 @@ export function runIsMcts(
       const vals = evaluator.evaluate(s, [], []).values;
       node.addValueEstimate(vals);
       const emptyCache: WorldNodeCache = {
+        obsHash,
+        raw: viewerRaw,
+        values: vals,
         legal: [],
         edges: [],
         priors: [],
@@ -315,6 +433,9 @@ export function runIsMcts(
       return e;
     });
     const cache: WorldNodeCache = {
+      obsHash,
+      raw: viewerRaw,
+      values,
       legal,
       edges,
       priors: norm,
@@ -366,7 +487,7 @@ export function runIsMcts(
     if (game.isTerminal(s)) {
       leafValue = game.terminalValues(s);
     } else {
-      const obs0 = viewerObservationKey(s);
+      const obs0 = viewerObservationKey(s, viewerPlayerId);
       let curr = rootChildrenByObs[rIdx].get(obs0);
       if (!curr) {
         curr = new IsNode(numPlayers, game.playerToMove(s));
@@ -471,7 +592,7 @@ export function runIsMcts(
             break;
           }
 
-          const nextObs = viewerObservationKey(s);
+          const nextObs = viewerObservationKey(s, viewerPlayerId);
           let nextNode = chosenEdge.childrenByObs.get(nextObs);
           if (!nextNode) {
             nextNode = new IsNode(numPlayers, game.playerToMove(s));
@@ -550,7 +671,7 @@ export function runIsMcts(
         Math.max(1, gumbelMaxActions),
         Math.max(1, simulations)
       );
-      let alive = candidates.slice(0, m);
+      let alive = selectGumbelCandidates(candidates, rootMirror.keys, m);
       const numPhases =
         alive.length <= 1 ? 1 : Math.ceil(Math.log2(alive.length));
       let simsLeft = simulations;
@@ -666,5 +787,6 @@ export function runIsMcts(
     rootVisits,
     player: rootMirror.player,
     rootNode: rootMirror,
+    rootChildrenByObs,
   };
 }

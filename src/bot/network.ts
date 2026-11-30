@@ -5,7 +5,7 @@
 // parameters. Offsets are in float32 elements; like PyTorch's nn.Linear,
 // weights have shape (out, in), row-major: output j = b[j] + sum_i W[j*in+i] x[i].
 import { GameState } from "../model/gameState";
-import { GameInput } from "../model/types";
+import { GameInput, GameInputPlayCard, GameInputType } from "../model/types";
 import { Evaluation, Evaluator } from "./mcts";
 import {
   ACTION_KEYS,
@@ -13,6 +13,8 @@ import {
   MARGINAL_KEYS,
   MarginalMove,
   marginalMove,
+  paymentVariantLogit,
+  paymentVariantMarginalKeys,
 } from "./actionKey";
 import { encodeStateRaw, featureScales, stateDim } from "./encodeState";
 
@@ -243,14 +245,16 @@ export class AzModel {
   }
 
   /**
-   * Forward pass of raw (unscaled) features, computing the logits of the
-   * given vocabulary indices (and optional marginal indices) only.
+   * Computes trunk hidden vector + scalar value/margin heads from raw features.
+   * Returned `h` is an internal scratch buffer; callers caching it must copy it.
    */
-  evaluateRaw(
-    raw: Uint8Array,
-    keyIndices: readonly number[],
-    marginalIndices: readonly number[] = []
-  ): ForwardOutput {
+  evaluateTrunkRaw(
+    raw: Uint8Array
+  ): {
+    h: Float32Array;
+    value: number;
+    margin: number;
+  } {
     const first = this.trunk[0];
     const p = this.params;
     let h = this.hidden[0];
@@ -271,32 +275,67 @@ export class AzModel {
       this.applyTrunkLayer(this.trunk[l], l, h, this.hidden[l]);
       h = this.hidden[l];
     }
+    const value = new Float32Array(1);
+    this.linear(this.value, h, value);
+    const margin = new Float32Array(1);
+    if (this.margin) {
+      this.linear(this.margin, h, margin);
+    }
+    return { h, value: Math.tanh(value[0]), margin: margin[0] };
+  }
+
+  evaluateSelectedHeads(
+    h: Float32Array,
+    keyIndices: readonly number[],
+    marginalIndices: readonly number[] = []
+  ): { logits: Float32Array; marginalLogits: Float32Array } {
+    const p = this.params;
     const policy = this.policy;
     const logits = new Float32Array(keyIndices.length);
-    keyIndices.forEach((k, idx) => {
+    for (let idx = 0; idx < keyIndices.length; idx++) {
+      const k = keyIndices[idx];
       let s = p[policy.offsetB + k];
       const row = policy.offsetW + k * policy.in;
       for (let i = 0; i < policy.in; i++) {
         s += p[row + i] * h[i];
       }
       logits[idx] = s;
-    });
+    }
     const marginal = this.marginal;
     const marginalLogits =
       marginal && marginalIndices.length > 0
         ? new Float32Array(marginalIndices.length)
         : new Float32Array(0);
     if (marginal && marginalIndices.length > 0) {
-      marginalIndices.forEach((m, idx) => {
+      for (let idx = 0; idx < marginalIndices.length; idx++) {
+        const m = marginalIndices[idx];
         let s = p[marginal.offsetB + m];
         const row = marginal.offsetW + m * marginal.in;
         for (let i = 0; i < marginal.in; i++) {
           s += p[row + i] * h[i];
         }
         marginalLogits[idx] = s;
-      });
+      }
     }
-    return this.heads(h, logits, marginalLogits);
+    return { logits, marginalLogits };
+  }
+
+  /**
+   * Forward pass of raw (unscaled) features, computing the logits of the
+   * given vocabulary indices (and optional marginal indices) only.
+   */
+  evaluateRaw(
+    raw: Uint8Array,
+    keyIndices: readonly number[],
+    marginalIndices: readonly number[] = []
+  ): ForwardOutput {
+    const { h, value, margin } = this.evaluateTrunkRaw(raw);
+    const { logits, marginalLogits } = this.evaluateSelectedHeads(
+      h,
+      keyIndices,
+      marginalIndices
+    );
+    return { logits, marginalLogits, value, margin };
   }
 
   private heads(
@@ -462,16 +501,77 @@ export function softmax(logits: ArrayLike<number>): number[] {
   return exps.map((e) => e / total);
 }
 
+const MAX_TRUNK_CACHE = 4096;
+
+type TrunkCacheEntry = {
+  raw: Uint8Array;
+  h: Float32Array;
+  value: number;
+  margin: number;
+};
+
+function hashRawObservation(raw: Uint8Array): number {
+  let h1 = 0x811c9dc5;
+  let h2 = 0x01000193;
+  for (let i = 0; i < raw.length; i++) {
+    const b = raw[i];
+    h1 = Math.imul(h1 ^ b, 0x01000193);
+    h2 = Math.imul(h2 ^ (b + i), 0x85ebca6b);
+  }
+  // Safe 53-bit integer combining both 32-bit hashes.
+  return (h1 >>> 0) * 2097152 + ((h2 >>> 0) & 0x1fffff);
+}
+
+function sameRawBytes(a: Uint8Array, b: Uint8Array): boolean {
+  if (a.length !== b.length) {
+    return false;
+  }
+  for (let i = 0; i < a.length; i++) {
+    if (a[i] !== b[i]) {
+      return false;
+    }
+  }
+  return true;
+}
+
 /**
  * Priors from the masked softmax over the legal keys (moves sharing a key
- * split its probability) and the value head for the player to move: [v, -v]
- * in a 2-player game.
+ * split its probability, weighted by payment quality for PLAY_CARD) and the
+ * value head for the player to move: [v, -v] in a 2-player game.
  */
 export class NetworkEvaluator implements Evaluator<GameState, GameInput> {
   private readonly model: AzModel;
+  private readonly trunkCache = new Map<number, TrunkCacheEntry>();
 
   constructor(model: AzModel) {
     this.model = model;
+  }
+
+  private getTrunk(raw: Uint8Array): { h: Float32Array; value: number } {
+    const hash = hashRawObservation(raw);
+    const hit = this.trunkCache.get(hash);
+    if (hit && sameRawBytes(hit.raw, raw)) {
+      return hit;
+    }
+    const { h, value, margin } = this.model.evaluateTrunkRaw(raw);
+    if (this.trunkCache.size >= MAX_TRUNK_CACHE) {
+      // Evict oldest half in insertion order.
+      let drop = MAX_TRUNK_CACHE >> 1;
+      for (const k of Array.from(this.trunkCache.keys())) {
+        this.trunkCache.delete(k);
+        if (--drop <= 0) {
+          break;
+        }
+      }
+    }
+    const entry: TrunkCacheEntry = {
+      raw: raw.slice(),
+      h: h.slice(),
+      value,
+      margin,
+    };
+    this.trunkCache.set(hash, entry);
+    return entry;
   }
 
   evaluate(
@@ -489,8 +589,10 @@ export class NetworkEvaluator implements Evaluator<GameState, GameInput> {
     const slotOfKey = new Map<string, number>();
     const keyIndices: number[] = [];
     const counts: number[] = [];
+    const membersBySlot: number[][] = [];
     let numKeyed = 0;
-    keys.forEach((key) => {
+    let hasMultiPaymentPlay = false;
+    keys.forEach((key, moveIdx) => {
       const k = key === null ? undefined : ACTION_KEY_INDEX.get(key);
       if (k === undefined) {
         return;
@@ -501,34 +603,58 @@ export class NetworkEvaluator implements Evaluator<GameState, GameInput> {
         slotOfKey.set(key!, keyIndices.length);
         keyIndices.push(k);
         counts.push(1);
+        membersBySlot.push([moveIdx]);
       } else {
         counts[slot]++;
+        membersBySlot[slot].push(moveIdx);
+        if (legal[moveIdx].inputType === GameInputType.PLAY_CARD) {
+          hasMultiPaymentPlay = true;
+        }
       }
     });
 
-    const useMarginal = this.model.hasMarginalHead && numKeyed < legal.length;
-    const decomps: (MarginalMove | null)[] = useMarginal
-      ? legal.map((m, i) => (keys[i] === null ? marginalMove(s, m) : null))
-      : [];
+    const hasUnkeyed = numKeyed < legal.length;
+    const useMarginal =
+      this.model.hasMarginalHead && (hasUnkeyed || hasMultiPaymentPlay);
+    const decomps: (MarginalMove | null)[] =
+      this.model.hasMarginalHead && hasUnkeyed
+        ? legal.map((m, i) => (keys[i] === null ? marginalMove(s, m) : null))
+        : [];
     const slotOfMarginal = new Map<number, number>();
     const marginalIndices: number[] = [];
+    const addM = (mIdx: number) => {
+      if (!slotOfMarginal.has(mIdx)) {
+        slotOfMarginal.set(mIdx, marginalIndices.length);
+        marginalIndices.push(mIdx);
+      }
+    };
     if (useMarginal) {
-      const addM = (mIdx: number) => {
-        if (!slotOfMarginal.has(mIdx)) {
-          slotOfMarginal.set(mIdx, marginalIndices.length);
-          marginalIndices.push(mIdx);
-        }
-      };
       decomps.forEach((d) => {
         if (d) {
           addM(d.sizeKey);
           d.elemWeights.forEach(([eIdx]) => addM(eIdx));
         }
       });
+      if (hasMultiPaymentPlay) {
+        membersBySlot.forEach((members) => {
+          if (
+            members.length > 1 &&
+            legal[members[0]].inputType === GameInputType.PLAY_CARD
+          ) {
+            members.forEach((mi) => {
+              paymentVariantMarginalKeys(
+                legal[mi] as GameInputPlayCard
+              ).forEach(addM);
+            });
+          }
+        });
+      }
     }
 
-    const { logits, marginalLogits, value } = this.model.evaluateRaw(
-      encodeStateRaw(s, seat),
+    const raw = encodeStateRaw(s, seat);
+    const { h, value } = this.getTrunk(raw);
+    const { logits, marginalLogits } = this.model.evaluateSelectedHeads(
+      h,
       keyIndices,
       marginalIndices
     );
@@ -536,12 +662,38 @@ export class NetworkEvaluator implements Evaluator<GameState, GameInput> {
     const values = s.players.map((_, i) =>
       i === seat ? value : -value / (n - 1)
     );
+    const getMLogit = (mIdx: number): number => {
+      const slot = slotOfMarginal.get(mIdx);
+      return slot !== undefined ? marginalLogits[slot] : 0;
+    };
 
-    if (!useMarginal || marginalIndices.length === 0) {
-      const priors = keys.map((key) => {
-        const slot = key === null ? undefined : slotOfKey.get(key);
-        return slot === undefined ? 0 : probs[slot] / counts[slot];
-      });
+    const keyedShare = hasUnkeyed
+      ? legal.length > 0
+        ? numKeyed / legal.length
+        : 0
+      : 1;
+    const priors = new Array(legal.length).fill(0);
+    membersBySlot.forEach((members, slot) => {
+      const mass = probs[slot] * keyedShare;
+      if (members.length === 1) {
+        priors[members[0]] = mass;
+      } else if (legal[members[0]].inputType === GameInputType.PLAY_CARD) {
+        const vScores = members.map((mi) =>
+          paymentVariantLogit(s, legal[mi] as GameInputPlayCard, getMLogit)
+        );
+        const weights = softmax(vScores);
+        members.forEach((mi, j) => {
+          priors[mi] = mass * weights[j];
+        });
+      } else {
+        const each = mass / members.length;
+        members.forEach((mi) => {
+          priors[mi] = each;
+        });
+      }
+    });
+
+    if (!hasUnkeyed || !this.model.hasMarginalHead) {
       return { priors, values };
     }
 
@@ -562,17 +714,7 @@ export class NetworkEvaluator implements Evaluator<GameState, GameInput> {
       }
     });
     const mProbs = softmax(unkeyedScores);
-    const keyedShare = legal.length > 0 ? numKeyed / legal.length : 0;
     const unkeyedShare = 1 - keyedShare;
-    const priors = new Array(legal.length).fill(0);
-    keys.forEach((key, i) => {
-      if (key !== null) {
-        const slot = slotOfKey.get(key);
-        if (slot !== undefined) {
-          priors[i] = (probs[slot] / counts[slot]) * keyedShare;
-        }
-      }
-    });
     unkeyedIndices.forEach((moveIdx, j) => {
       priors[moveIdx] = mProbs[j] * unkeyedShare;
     });

@@ -888,4 +888,30 @@ describe("Phase 3 belief tracking in determinize", () => {
     const afterHaven = inferKnownOpponentCards(gs, viewer.playerId);
     expect(afterHaven.get(opp.playerId) || []).to.eql([]);
   });
+
+  it("preserves known opponent cards across resource donations and tracks viewer-gifted cards", () => {
+    const gs = testInitialGameState({
+      meadowCards: [
+        CardName.FARM,
+        CardName.POST_OFFICE,
+        CardName.KING,
+        CardName.QUEEN,
+        CardName.INN,
+        CardName.CRANE,
+        CardName.CHAPEL,
+        CardName.STOREHOUSE,
+      ],
+    });
+    const [opp, viewer] = gs.players;
+    // Gift KING from viewer to opp (as Teacher/Post Office does) at log index 0.
+    const gifts = [
+      { afterLogLen: 0, oppId: opp.playerId, cards: [CardName.KING] },
+    ];
+    // Opponent donates berries via Monastery ("gave 2 BERRY"): must NOT clear KING!
+    gs.addGameLog([opp, " gave 2 BERRY to ", viewer, " to gain 4 VP."]);
+    // Opponent activates Post Office discarding 0 cards ("discarded 0 CARD"): must NOT clear KING!
+    gs.addGameLog([opp, " discarded 0 CARD and drew 2 CARD."]);
+    const tracked = inferKnownOpponentCards(gs, viewer.playerId, gifts);
+    expect(tracked.get(opp.playerId)).to.eql([CardName.KING]);
+  });
 });

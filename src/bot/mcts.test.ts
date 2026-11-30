@@ -12,6 +12,7 @@ import {
   sampleGamma,
   sampleGumbel,
   sampleIndex,
+  selectGumbelCandidates,
   visitPolicy,
 } from "./mcts";
 
@@ -475,6 +476,41 @@ describe("mcts", () => {
       // With identical Q-values and identical key mass (0.5 vs 0.5), DUP's two
       // variants split their key mass so DUP total equals SOLO.
       expect(Math.abs(imp[0] + imp[1] - imp[2]) < 1e-6).to.be(true);
+
+      // With unequal within-key priors (0.45 + 0.05 = 0.50 vs 0.50), best variant
+      // keeps log(0.50), inferior variant is penalized, and sum still equals 0.50.
+      const resUnequal = runMcts(
+        collapsedGame,
+        {
+          evaluate: () => ({
+            priors: [0.45, 0.05, 0.5],
+            values: [0, 0],
+          }),
+        },
+        s,
+        { simulations: 0, cPuct: 1.5, gumbel: true, rng: createSeededRng(3) }
+      );
+      const u = gumbelImprovedPolicy(resUnequal.rootNode);
+      expect(
+        Math.abs(u.logActionPriors[0] - u.logActionPriors[2]) < 1e-9
+      ).to.be(true);
+      expect(u.logActionPriors[0] > u.logActionPriors[1]).to.be(true);
+      expect(Math.abs(u.policy[0] + u.policy[1] - u.policy[2]) < 1e-6).to.be(
+        true
+      );
+
+      // selectGumbelCandidates prevents one multi-variant key from crowding out others.
+      const keys = ["A", "A", "A", "A", "B", "C"];
+      expect(selectGumbelCandidates([0, 1, 2, 3, 4, 5], keys, 4, 2)).to.eql([
+        0,
+        1,
+        4,
+        5,
+      ]);
+      // Backfills when distinct keys cannot fill m.
+      expect(
+        selectGumbelCandidates([0, 1, 2, 3, 4], ["A", "A", "A", "A", "B"], 4, 2)
+      ).to.eql([0, 1, 4, 2]);
     });
   });
 });

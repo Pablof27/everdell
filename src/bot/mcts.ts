@@ -338,7 +338,7 @@ export function runMcts<S, A>(
         Math.max(1, gumbelMaxActions),
         Math.max(1, simulations)
       );
-      let alive = candidates.slice(0, m);
+      let alive = selectGumbelCandidates(candidates, root.keys, m);
       const numPhases =
         alive.length <= 1 ? 1 : Math.ceil(Math.log2(alive.length));
       let simsLeft = simulations;
@@ -575,12 +575,48 @@ export function completedQValues<S, A>(node: MctsNode<S, A>): number[] {
  *   scores[a] = log(rawPriors[a]) + (cVisit + max_b N(b)) * cScale * completedQ(a)
  *   policy    = maskedSoftmax(scores)
  */
+export function selectGumbelCandidates(
+  orderedIndices: readonly number[],
+  keys: readonly (string | null)[],
+  m: number,
+  maxPerKey = 2
+): number[] {
+  if (orderedIndices.length <= m) {
+    return orderedIndices.slice();
+  }
+  const picked: number[] = [];
+  const overflow: number[] = [];
+  const usedByKey = new Map<string, number>();
+  for (const idx of orderedIndices) {
+    if (picked.length >= m) {
+      break;
+    }
+    const k = keys[idx];
+    if (k === null) {
+      picked.push(idx);
+      continue;
+    }
+    const cnt = usedByKey.get(k) || 0;
+    if (cnt < maxPerKey) {
+      usedByKey.set(k, cnt + 1);
+      picked.push(idx);
+    } else {
+      overflow.push(idx);
+    }
+  }
+  for (let i = 0; i < overflow.length && picked.length < m; i++) {
+    picked.push(overflow[i]);
+  }
+  return picked;
+}
+
 /**
  * Gumbel AlphaZero's `qtransform_completed_by_mix_value` (DeepMind `mctx`):
  *   1. Complete unvisited Q-values with v_mix (eq. 10).
  *   2. Rescale completed Q-values to [0, 1] via (q - minQ) / max(1e-8, maxQ - minQ).
- *   3. scores[a] = log P(key(a)) + (cVisit + max_b N(b)) * cScale * rescaledQ(a),
- *      with default cVisit = 50, cScale = 0.1.
+ *   3. scores[a] = log(P(key) * p(a)/max_{b in key} p(b)) + (cVisit + max_b N(b)) * cScale * rescaledQ(a),
+ *      preserving full card mass log P(key) on the top payment variant while
+ *      penalizing inferior payment variants and summing back to P(key) at Q = const.
  */
 export function gumbelImprovedPolicy<S, A>(
   node: MctsNode<S, A>,
@@ -592,23 +628,28 @@ export function gumbelImprovedPolicy<S, A>(
     return { policy: [], scores: [], logActionPriors: [] };
   }
   const keyMass = new Map<string, number>();
+  const keyMax = new Map<string, number>();
   const keyCounts = new Map<string, number>();
   for (let i = 0; i < n; i++) {
     const k = node.keys[i];
     if (k !== null && !node.invalid[i]) {
-      keyMass.set(
-        k,
-        (keyMass.get(k) || 0) + (node.rawPriors[i] ?? node.priors[i] ?? 0)
-      );
+      const pr = Math.max(0, node.rawPriors[i] ?? node.priors[i] ?? 0);
+      keyMass.set(k, (keyMass.get(k) || 0) + pr);
+      if (pr > (keyMax.get(k) || 0)) {
+        keyMax.set(k, pr);
+      }
       keyCounts.set(k, (keyCounts.get(k) || 0) + 1);
     }
   }
   const logActionPriors = node.actions.map((_, i) => {
     const k = node.keys[i];
-    const baseP =
-      k !== null && keyMass.has(k)
-        ? keyMass.get(k)!
-        : node.rawPriors[i] ?? node.priors[i] ?? 1 / n;
+    const pr = Math.max(0, node.rawPriors[i] ?? node.priors[i] ?? 1 / n);
+    let baseP = pr;
+    if (k !== null && keyMass.has(k)) {
+      const mass = keyMass.get(k)!;
+      const mx = keyMax.get(k) || 0;
+      baseP = mx > 0 ? mass * (pr / mx) : mass / (keyCounts.get(k) || 1);
+    }
     return Math.log(Math.max(1e-12, baseP));
   });
 
@@ -657,7 +698,13 @@ export function gumbelImprovedPolicy<S, A>(
     if (!Number.isFinite(sc)) {
       return 0;
     }
-    const mult = node.keys[i] !== null ? keyCounts.get(node.keys[i]!) || 1 : 1;
+    let mult = 1;
+    const k = node.keys[i];
+    if (k !== null && keyMass.has(k)) {
+      const mass = keyMass.get(k)!;
+      const mx = keyMax.get(k) || 0;
+      mult = mx > 0 ? mass / mx : keyCounts.get(k) || 1;
+    }
     const e = Math.exp(sc - maxScore) / mult;
     sumExp += e;
     return e;

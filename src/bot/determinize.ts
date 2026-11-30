@@ -4,19 +4,27 @@ import { Rng, random, shuffle } from "../model/random";
 
 export type OpponentBeliefs = ReadonlyMap<string, readonly CardName[]>;
 
+export type GiftedCardRecord = {
+  afterLogLen: number;
+  oppId: string;
+  cards: readonly CardName[];
+};
+
 /**
- * Infers cards that opponents are publicly known to hold from the visible game
- * log (eg. cards drawn face-up from the Meadow during Prepare for Season,
- * Undertaker, Lamplighter, or Observatory), conservatively clearing unknown
- * discards/transfers so we never falsely pin a card an opponent may have shed.
+ * Infers cards that opponents are known to hold from the visible game log
+ * (eg. cards drawn face-up from the Meadow during Prepare for Season,
+ * Undertaker, Lamplighter, or Observatory) plus any cards `viewerPlayerId`
+ * personally handed to an opponent (eg. Teacher, Post Office), conservatively
+ * clearing unknown hand discards/transfers so we never pin a shed card.
  */
 export function inferKnownOpponentCards(
   gameState: GameState,
-  viewerPlayerId: string
+  viewerPlayerId: string,
+  giftedHistory: readonly GiftedCardRecord[] = []
 ): OpponentBeliefs {
-  const logs: GameLogEntry[] = gameState.getGameLog();
+  const logs: GameLogEntry[] = gameState.getGameLog() || [];
   const result = new Map<string, CardName[]>();
-  if (!logs || logs.length === 0) {
+  if (logs.length === 0 && giftedHistory.length === 0) {
     return result;
   }
   const oppIdByName = new Map<string, string>();
@@ -30,7 +38,23 @@ export function inferKnownOpponentCards(
     return result;
   }
 
-  for (const { entry } of logs) {
+  let giftPtr = 0;
+  const applyGiftsUpTo = (logIdx: number) => {
+    while (
+      giftPtr < giftedHistory.length &&
+      giftedHistory[giftPtr].afterLogLen <= logIdx
+    ) {
+      const g = giftedHistory[giftPtr++];
+      const arr = result.get(g.oppId);
+      if (arr) {
+        g.cards.forEach((c) => arr.push(c));
+      }
+    }
+  };
+
+  for (let logIdx = 0; logIdx < logs.length; logIdx++) {
+    applyGiftsUpTo(logIdx);
+    const { entry } = logs[logIdx];
     const playersInEntry: string[] = [];
     const cardsInEntry: CardName[] = [];
     let textJoined = "";
@@ -41,6 +65,8 @@ export function inferKnownOpponentCards(
       } else if (part.type === "entity" && part.entityType === "card") {
         cardsInEntry.push(part.card);
         textJoined += `<C:${part.card}>`;
+      } else if (part.type === "symbol") {
+        textJoined += part.symbol;
       } else if (
         part.type === "text" ||
         part.type === "em" ||
@@ -89,10 +115,27 @@ export function inferKnownOpponentCards(
       continue;
     }
 
-    // 3. Explicit named discard from hand removes those cards; unnamed discard or
-    //    handing cards to another player conservatively clears tracked cards.
-    if (textJoined.includes(" discarded ") || textJoined.includes(" gave ")) {
-      if (cardsInEntry.length > 0 && textJoined.includes("from their hand")) {
+    // 3. Hand card transfers (eg. Post Office "gave <P> 2 CARD", Teacher "drew 2 CARD and gave 1")
+    //    vs resource transfers (Monk/Monastery/Shepherd: "gave 2 BERRY" -> must NOT clear hand!).
+    const isCardGive =
+      textJoined.includes(" gave ") &&
+      (textJoined.includes(" CARD") ||
+        textJoined.includes("drew 2 CARD and gave 1"));
+    const isHandDiscard =
+      textJoined.includes(" discarded ") &&
+      !textJoined.includes("discarded 0 CARD") &&
+      !textJoined.includes("discarded reserved ") &&
+      !textJoined.includes("from the Meadow") &&
+      !textJoined.includes("from the Station") &&
+      !textJoined.includes("from their city") &&
+      !textJoined.includes("from your city");
+
+    if (isCardGive || isHandDiscard) {
+      if (
+        isHandDiscard &&
+        cardsInEntry.length > 0 &&
+        textJoined.includes("from their hand")
+      ) {
         cardsInEntry.forEach((c) => {
           const idx = known.indexOf(c);
           if (idx !== -1) {
@@ -104,6 +147,7 @@ export function inferKnownOpponentCards(
       }
     }
   }
+  applyGiftsUpTo(logs.length);
 
   return result;
 }

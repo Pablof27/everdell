@@ -3,11 +3,13 @@
 // and no policy target). Moves that only differ by how they are paid share
 // their card's key.
 import { GameState } from "../model/gameState";
+import { Card } from "../model/card";
 import {
   AdornmentName,
   CardName,
   EventName,
   GameInput,
+  GameInputPlayCard,
   GameInputType,
   LocationName,
   ResourceType,
@@ -16,7 +18,10 @@ import {
   VisitorName,
   WorkerPlacementInfo,
 } from "../model/types";
-import { getPaymentForCardOptions } from "./legalMoves";
+import {
+  getPaymentForCardOptions,
+  isSacrificePlayedCardsMove,
+} from "./legalMoves";
 
 const MAX_GENERIC_OPTIONS = 8;
 const MAX_PAYMENT_VARIANTS = 4;
@@ -294,10 +299,13 @@ export function marginalMove(
     }
     case GameInputType.SELECT_PLAYED_CARDS: {
       const items = move.clientOptions.selectedCards;
+      const prefix = isSacrificePlayedCardsMove(move) ? "DROP" : "PICK";
       const sizeKey = Math.min(NUM_MARGINAL_SIZES - 1, items.length);
       return {
         sizeKey,
-        elemWeights: packElemWeights(items.map((it) => `PICK:${it.cardName}`)),
+        elemWeights: packElemWeights(
+          items.map((it) => `${prefix}:${it.cardName}`)
+        ),
       };
     }
     case GameInputType.SELECT_RESOURCES: {
@@ -323,4 +331,122 @@ export function marginalMove(
     default:
       return null;
   }
+}
+
+const SCARCITY_PENALTY: Record<string, number> = {
+  [ResourceType.TWIG]: 0.0,
+  [ResourceType.RESIN]: 0.03,
+  [ResourceType.BERRY]: 0.05,
+  [ResourceType.PEBBLE]: 0.1,
+};
+
+/**
+ * Marginal key indices (`DROP:<card>`, `SPEND:<res>`) consulted when ranking
+ * multiple `PLAY_CARD` payment variants sharing `PLAY:<card>`.
+ */
+export function paymentVariantMarginalKeys(move: GameInputPlayCard): number[] {
+  const out: number[] = [];
+  const p = move.clientOptions.paymentOptions;
+  if (p.cardToDungeon) {
+    const k = MARGINAL_KEY_INDEX.get(`DROP:${p.cardToDungeon}`);
+    if (k !== undefined) {
+      out.push(k);
+    }
+  }
+  if (p.cardToUse) {
+    const k = MARGINAL_KEY_INDEX.get(`DROP:${p.cardToUse}`);
+    if (k !== undefined) {
+      out.push(k);
+    }
+  }
+  if (p.resources) {
+    for (const r of MARGINAL_RESOURCES) {
+      if ((p.resources[r] || 0) > 0) {
+        const k = MARGINAL_KEY_INDEX.get(`SPEND:${r}`);
+        if (k !== undefined) {
+          out.push(k);
+        }
+      }
+    }
+  }
+  return out;
+}
+
+/**
+ * Relative log-preference among distinct payment options for the same card.
+ * Identical `paymentOptions` yield identical scores.
+ */
+export function paymentVariantLogit(
+  gameState: GameState,
+  move: GameInputPlayCard,
+  getMarginalLogit: (mIdx: number) => number
+): number {
+  if (!move.clientOptions.card) {
+    return 0;
+  }
+  const player = gameState.getActivePlayer();
+  const card = Card.fromName(move.clientOptions.card);
+  const p = move.clientOptions.paymentOptions;
+  const baseCost =
+    (card.baseCost[ResourceType.TWIG] || 0) +
+    (card.baseCost[ResourceType.RESIN] || 0) +
+    (card.baseCost[ResourceType.PEBBLE] || 0) +
+    (card.baseCost[ResourceType.BERRY] || 0);
+  const occupiedSpaces = player.getNumOccupiedSpacesInCity();
+  let score = 0;
+
+  if (p.useAssociatedCard) {
+    score += 1.5;
+  }
+  if (p.occupyCardWithGoldenLeaf) {
+    score += 1.0;
+  }
+
+  let resourcesPaid = 0;
+  let spendLogitSum = 0;
+  if (p.resources) {
+    for (const r of MARGINAL_RESOURCES) {
+      const cnt = p.resources[r] || 0;
+      if (cnt > 0) {
+        resourcesPaid += cnt;
+        const mIdx = MARGINAL_KEY_INDEX.get(`SPEND:${r}`);
+        if (mIdx !== undefined) {
+          spendLogitSum += cnt * getMarginalLogit(mIdx);
+        }
+        const stock = player.getNumResourcesByType(r);
+        score += cnt * (0.02 * Math.min(8, stock) - (SCARCITY_PENALTY[r] || 0));
+      }
+    }
+  }
+  score -= 0.12 * resourcesPaid;
+  if (resourcesPaid > 0) {
+    score += 0.15 * (spendLogitSum / resourcesPaid);
+  }
+
+  if (p.cardToUse) {
+    if (p.cardToUse === CardName.INN || p.cardToUse === CardName.HOTEL) {
+      score += 0.8;
+    } else if (p.cardToUse === CardName.QUEEN) {
+      // Queen spends an entire worker placement; when raw resources are also
+      // affordable, prefer saving the worker unless saving >= 4 scarce resources.
+      score -= 1.0;
+    } else {
+      const saved = Math.max(0, baseCost - resourcesPaid);
+      score += 0.35 * (saved - 2.5) + (occupiedSpaces >= 14 ? 0.6 : -0.2);
+    }
+  }
+
+  if (p.cardToDungeon) {
+    const victim = Card.fromName(p.cardToDungeon);
+    const dropIdx = MARGINAL_KEY_INDEX.get(`DROP:${p.cardToDungeon}`);
+    const dropLogit = dropIdx !== undefined ? getMarginalLogit(dropIdx) : 0;
+    const saved = Math.max(0, baseCost - resourcesPaid);
+    score +=
+      0.3 * (saved - 2.2) -
+      0.5 * victim.baseVP +
+      0.2 * dropLogit +
+      (occupiedSpaces >= 14 ? 0.6 : -0.6);
+  }
+
+  return score;
 }

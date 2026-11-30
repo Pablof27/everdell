@@ -2,7 +2,9 @@ import expect from "expect.js";
 import { testInitialGameState } from "../model/testHelpers";
 import {
   CardName,
+  EventName,
   GameInput,
+  GameInputPlayCard,
   GameInputType,
   ResourceType,
 } from "../model/types";
@@ -16,6 +18,7 @@ import {
   NUM_MARGINAL_SIZES,
   actionKey,
   marginalMove,
+  paymentVariantLogit,
 } from "./actionKey";
 import { getLegalMoves } from "./legalMoves";
 import { randomPlayPositions } from "./botTestHelpers";
@@ -192,5 +195,126 @@ describe("actionKey", () => {
     expect(gainRes!.sizeKey).to.be(MARGINAL_KEY_INDEX.get("SIZE:3"));
     const rSum = gainRes!.elemWeights.reduce((s, [, w]) => s + w, 0);
     expect(Math.abs(rSum - 1) < 1e-9).to.be(true);
+  });
+
+  it("routes city-sacrifice SELECT_PLAYED_CARDS to DROP: and activations to PICK:", () => {
+    const gs = testInitialGameState();
+    const owner = gs.activePlayerId;
+    const castle = { cardName: CardName.CASTLE, cardOwnerId: owner };
+    const farm = { cardName: CardName.FARM, cardOwnerId: owner };
+
+    const ruinsDrop = marginalMove(gs, {
+      inputType: GameInputType.SELECT_PLAYED_CARDS,
+      prevInputType: GameInputType.PLAY_CARD,
+      cardContext: CardName.RUINS,
+      cardOptions: [castle, farm],
+      minToSelect: 1,
+      maxToSelect: 1,
+      clientOptions: { selectedCards: [farm] },
+    });
+    expect(ruinsDrop!.elemWeights[0][0]).to.be(
+      MARGINAL_KEY_INDEX.get("DROP:Farm")
+    );
+
+    const croakDrop = marginalMove(gs, {
+      inputType: GameInputType.SELECT_PLAYED_CARDS,
+      prevInputType: GameInputType.CLAIM_EVENT,
+      eventContext: EventName.SPECIAL_CROAK_WART_CURE,
+      cardOptions: [castle, farm],
+      minToSelect: 2,
+      maxToSelect: 2,
+      clientOptions: { selectedCards: [castle, farm] },
+    });
+    expect(
+      croakDrop!.elemWeights.every(([idx]) =>
+        MARGINAL_KEYS[idx].startsWith("DROP:")
+      )
+    ).to.be(true);
+
+    const chipPick = marginalMove(gs, {
+      inputType: GameInputType.SELECT_PLAYED_CARDS,
+      prevInputType: GameInputType.PLAY_CARD,
+      cardContext: CardName.CHIP_SWEEP,
+      cardOptions: [farm],
+      minToSelect: 1,
+      maxToSelect: 1,
+      clientOptions: { selectedCards: [farm] },
+    });
+    expect(chipPick!.elemWeights[0][0]).to.be(
+      MARGINAL_KEY_INDEX.get("PICK:Farm")
+    );
+  });
+
+  it("paymentVariantLogit prefers free chains, protects Queen workers, and spares high-VP Dungeon victims", () => {
+    const gs = testInitialGameState();
+    gs.getActivePlayer().gainResources(gs, {
+      [ResourceType.BERRY]: 6,
+      [ResourceType.TWIG]: 3,
+    });
+    const zeroM = () => 0;
+    const makeKing = (
+      paymentOptions: GameInputPlayCard["clientOptions"]["paymentOptions"]
+    ): GameInputPlayCard => ({
+      inputType: GameInputType.PLAY_CARD,
+      clientOptions: {
+        card: CardName.KING,
+        source: "HAND",
+        paymentOptions,
+      },
+    });
+    const freeChain = paymentVariantLogit(
+      gs,
+      makeKing({ useAssociatedCard: true, resources: {} }),
+      zeroM
+    );
+    const rawBerries = paymentVariantLogit(
+      gs,
+      makeKing({ resources: { [ResourceType.BERRY]: 6 } }),
+      zeroM
+    );
+    const dungeonPigeon = paymentVariantLogit(
+      gs,
+      makeKing({
+        cardToDungeon: CardName.POSTAL_PIGEON,
+        resources: { [ResourceType.BERRY]: 3 },
+      }),
+      zeroM
+    );
+    const dungeonQueen = paymentVariantLogit(
+      gs,
+      makeKing({
+        cardToDungeon: CardName.QUEEN,
+        resources: { [ResourceType.BERRY]: 3 },
+      }),
+      zeroM
+    );
+    expect(freeChain > rawBerries).to.be(true);
+    expect(dungeonPigeon > dungeonQueen).to.be(true);
+
+    const twigBargeRes = paymentVariantLogit(
+      gs,
+      {
+        inputType: GameInputType.PLAY_CARD,
+        clientOptions: {
+          card: CardName.TWIG_BARGE,
+          source: "HAND",
+          paymentOptions: { resources: { [ResourceType.TWIG]: 1 } },
+        },
+      },
+      zeroM
+    );
+    const twigBargeQueen = paymentVariantLogit(
+      gs,
+      {
+        inputType: GameInputType.PLAY_CARD,
+        clientOptions: {
+          card: CardName.TWIG_BARGE,
+          source: "HAND",
+          paymentOptions: { cardToUse: CardName.QUEEN, resources: {} },
+        },
+      },
+      zeroM
+    );
+    expect(twigBargeRes > twigBargeQueen).to.be(true);
   });
 });

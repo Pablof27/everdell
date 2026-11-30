@@ -20,6 +20,7 @@ import {
   terminalValues,
 } from "./everdellGame";
 import { MctsBot, pickMove } from "./mctsBot";
+import { viewerObservationKey } from "./ismcts";
 import { evaluate, handTunedWeights } from "./evaluations";
 import { randomPlayPositions } from "./botTestHelpers";
 
@@ -315,5 +316,67 @@ describe("MCTS on Everdell", () => {
     expect(() =>
       opening.next(cloneDeep(chosenOpen), true, true)
     ).to.not.throwException();
+  });
+
+  it("IS-MCTS splits viewer deck-reveal observations and reuses intra-turn subtrees", () => {
+    const gsA = testInitialGameState({
+      cardsInHand: [CardName.POSTAL_PIGEON],
+      meadowCards: [],
+    });
+    const viewerId = gsA.activePlayerId;
+    const json1 = gsA.toJSON({ includePrivate: true, isRoot: false });
+    json1.pendingGameInputs = [
+      {
+        inputType: GameInputType.SELECT_CARDS,
+        prevInputType: GameInputType.PLAY_CARD,
+        cardContext: CardName.POSTAL_PIGEON,
+        cardOptions: [CardName.KING, CardName.FARM],
+        minToSelect: 0,
+        maxToSelect: 1,
+        clientOptions: { selectedCards: [] },
+      },
+    ];
+    const json2 = cloneDeep(json1);
+    (json2.pendingGameInputs[0] as any).cardOptions = [
+      CardName.FOOL,
+      CardName.RUINS,
+    ];
+    const rev1 = GameState.fromJSON(json1);
+    const rev2 = GameState.fromJSON(json2);
+    expect(viewerObservationKey(rev1, viewerId)).to.not.be(
+      viewerObservationKey(rev2, viewerId)
+    );
+    // For the non-active viewer, opponent pending decisions remain merged.
+    const oppViewer = gsA.players[1].playerId;
+    expect(viewerObservationKey(rev1, oppViewer)).to.be(
+      viewerObservationKey(rev2, oppViewer)
+    );
+
+    // Intra-turn IS-MCTS subtree reuse on FOREST_TWO_WILD -> SELECT_RESOURCES.
+    const gsWild = testInitialGameState({
+      meadowCards: [],
+      forestLocations: [LocationName.FOREST_TWO_WILD],
+    });
+    const isBot = new MctsBot({
+      rng: createSeededRng(41),
+      evaluator: new LinearEvaluator(handTunedWeights(), {
+        mode: "rootPlayer",
+      }),
+      simulations: 32,
+      determinizations: 3,
+      ismcts: true,
+      gumbel: true,
+    });
+    const game = new EverdellSearchGame(gsWild, { rng: createSeededRng(1) });
+    const rootMoves = game.legalActions(gsWild);
+    const wildIdx = rootMoves.findIndex(
+      (m) =>
+        m.inputType === GameInputType.PLACE_WORKER &&
+        m.clientOptions.location === LocationName.FOREST_TWO_WILD
+    );
+    expect(isBot.search(gsWild, rootMoves).reusedTrees).to.be(0);
+    const nextGs = gsWild.next(cloneDeep(rootMoves[wildIdx]), true, true);
+    const subMoves = game.legalActions(nextGs);
+    expect(isBot.search(nextGs, subMoves).reusedTrees).to.be(1);
   });
 });
