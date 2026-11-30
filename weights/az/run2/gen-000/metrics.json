@@ -1,0 +1,93 @@
+{
+ "positions": 291715,
+ "games": 2500,
+ "files": 313,
+ "trainPositions": 277145,
+ "heldOutPositions": 14570,
+ "steps": 1084,
+ "seconds": 10.991405010223389,
+ "args": {
+  "data": [
+   "data/az/run2/warm"
+  ],
+  "encoding": null,
+  "window": 0,
+  "out": "weights/az/run2/gen-000",
+  "init": null,
+  "hidden": "256,128",
+  "epochs": 4,
+  "batch": 1024,
+  "lr": 0.001,
+  "wd": 0.0001,
+  "margin_weight": 0.5,
+  "q_weight": 0.25,
+  "holdout": 0.05,
+  "seed": 1,
+  "device": "cpu",
+  "tag": "run2/warm",
+  "overfit": 0,
+  "steps": 200,
+  "random_init": false,
+  "export_fixture": null
+ },
+ "train": {
+  "policyCE": 1.865907049841351,
+  "marginalCE": 1.8360398279296026,
+  "valueMSE": 0.32240840544303256,
+  "marginHuber": 0.0747772879484627
+ },
+ "heldOutBefore": {
+  "policyCE": 2.358534283344972,
+  "policyKL": 0.8532121293129444,
+  "marginalCE": 1.5105232555196033,
+  "marginalKL": 0.25825652988275627,
+  "valueMSE": 0.972393911933768,
+  "valueSignAcc": 0.5063856960408685,
+  "endgameSignAcc": 0.55284269271015,
+  "policyEntropy": 2.3507292228764602,
+  "calibration": [
+   {
+    "v": "[-0.2,0.2)",
+    "meanZ": 0.012354152367879203,
+    "n": 14570
+   }
+  ]
+ },
+ "heldOut": {
+  "policyCE": 1.8598013347511426,
+  "policyKL": 0.3544791683198959,
+  "marginalCE": 1.3764099261727751,
+  "marginalKL": 0.12414312142930273,
+  "valueMSE": 0.9057538097331846,
+  "valueSignAcc": 0.6671633319142898,
+  "endgameSignAcc": 0.7673526334147193,
+  "policyEntropy": 1.8637220174422295,
+  "calibration": [
+   {
+    "v": "[-1.0,-0.6)",
+    "meanZ": -0.5345155161494617,
+    "n": 3158
+   },
+   {
+    "v": "[-0.6,-0.2)",
+    "meanZ": -0.2028913260219342,
+    "n": 2006
+   },
+   {
+    "v": "[-0.2,0.2)",
+    "meanZ": -0.11584158415841585,
+    "n": 2020
+   },
+   {
+    "v": "[0.2,0.6)",
+    "meanZ": 0.07127794179671025,
+    "n": 2371
+   },
+   {
+    "v": "[0.6,1.0)",
+    "meanZ": 0.4666001994017946,
+    "n": 5015
+   }
+  ]
+ }
+}

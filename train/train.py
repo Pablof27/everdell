@@ -47,7 +47,13 @@ def encoding_hash(enc):
     """FNV-1a of the encoding, identical to encodingHash() in selfplay.ts
     (over the UTF-16 code units of JSON.stringify's output)."""
     text = json.dumps(
-        [enc["numPlayers"], enc["stateDim"], enc["scales"], enc["keys"]],
+        [
+            enc["numPlayers"],
+            enc["stateDim"],
+            enc["scales"],
+            enc["keys"],
+            enc["marginalKeys"],
+        ],
         separators=(",", ":"),
         ensure_ascii=False,
     )
@@ -101,11 +107,16 @@ class Dataset:
         self.encoding = encoding
         self.dim = encoding["stateDim"]
         self.num_keys = len(encoding["keys"])
+        self.num_mkeys = len(encoding["marginalKeys"])
+        self.num_msizes = int(encoding.get("numMarginalSizes", 9))
         self.mask_bytes = (self.num_keys + 7) // 8
+        self.mmask_bytes = (self.num_mkeys + 7) // 8
         expected_hash = encoding_hash(encoding)
-        parts = {k: [] for k in ["states", "seat", "hasPolicy", "legalMask", "z",
-                                 "margin", "rootValue", "game", "move"]}
+        parts = {k: [] for k in ["states", "seat", "hasPolicy", "legalMask",
+                                 "hasMarginal", "legalMarginalMask",
+                                 "z", "margin", "rootValue", "game", "move"]}
         pol_keys, pol_probs, pol_counts = [], [], []
+        mpol_keys, mpol_probs, mpol_counts = [], [], []
         game_offset = 0
         self.games = []
         for path in files:
@@ -118,6 +129,8 @@ class Dataset:
             n = header["numPositions"]
             parts["states"].append(sec["states"].reshape(n, self.dim))
             parts["legalMask"].append(sec["legalMask"].reshape(n, self.mask_bytes))
+            parts["hasMarginal"].append(sec["hasMarginal"])
+            parts["legalMarginalMask"].append(sec["legalMarginalMask"].reshape(n, self.mmask_bytes))
             for k in ["seat", "hasPolicy", "z", "margin", "rootValue", "move"]:
                 parts[k].append(sec[k])
             parts["game"].append(sec["game"].astype(np.int64) + game_offset)
@@ -125,6 +138,10 @@ class Dataset:
             pol_counts.append(offsets[1:] - offsets[:-1])
             pol_keys.append(sec["policyKeys"])
             pol_probs.append(sec["policyProbs"])
+            moffsets = sec["marginalOffsets"].astype(np.int64)
+            mpol_counts.append(moffsets[1:] - moffsets[:-1])
+            mpol_keys.append(sec["marginalKeys"])
+            mpol_probs.append(sec["marginalProbs"])
             for g in header["games"]:
                 self.games.append({**g, "file": path})
             game_offset += len(header["games"])
@@ -132,6 +149,8 @@ class Dataset:
             raise ValueError("No self-play files")
         self.states = np.concatenate(parts["states"])
         self.legal_mask = np.concatenate(parts["legalMask"])
+        self.has_marginal = np.concatenate(parts["hasMarginal"])
+        self.legal_mmask = np.concatenate(parts["legalMarginalMask"])
         self.seat = np.concatenate(parts["seat"])
         self.has_policy = np.concatenate(parts["hasPolicy"]).astype(bool)
         self.z = np.concatenate(parts["z"]).astype(np.float32)
@@ -143,6 +162,10 @@ class Dataset:
         self.pol_offsets = np.concatenate([[0], np.cumsum(counts)]).astype(np.int64)
         self.pol_keys = np.concatenate(pol_keys).astype(np.int64)
         self.pol_probs = np.concatenate(pol_probs).astype(np.float32)
+        mcounts = np.concatenate(mpol_counts)
+        self.mpol_offsets = np.concatenate([[0], np.cumsum(mcounts)]).astype(np.int64)
+        self.mpol_keys = np.concatenate(mpol_keys).astype(np.int64)
+        self.mpol_probs = np.concatenate(mpol_probs).astype(np.float32)
         self.inv_scales = (1.0 / np.asarray(encoding["scales"], dtype=np.float32))
         # Position index within its game, as a fraction of the game length.
         lengths = np.bincount(self.game)
@@ -151,22 +174,31 @@ class Dataset:
     def __len__(self):
         return len(self.z)
 
-    def batch(self, idx, device, q_weight=0.0):
-        x = torch.from_numpy(self.states[idx].astype(np.float32) * self.inv_scales)
-        mask = np.unpackbits(self.legal_mask[idx], axis=1, bitorder="little")
-        mask = torch.from_numpy(mask[:, : self.num_keys].astype(bool))
-        # Sparse policy targets -> dense rows.
-        starts = self.pol_offsets[idx]
-        counts = self.pol_offsets[idx + 1] - starts
+    def _sparse_to_dense(self, idx, offsets, keys_arr, probs_arr, width):
+        starts = offsets[idx]
+        counts = offsets[idx + 1] - starts
         total = int(counts.sum())
-        target = torch.zeros(len(idx), self.num_keys)
+        target = torch.zeros(len(idx), width)
         if total:
             rows = np.repeat(np.arange(len(idx)), counts)
             first = np.repeat(np.cumsum(counts) - counts, counts)
             pos = np.arange(total) - first + np.repeat(starts, counts)
-            target[torch.from_numpy(rows), torch.from_numpy(self.pol_keys[pos])] = (
-                torch.from_numpy(self.pol_probs[pos])
+            target[torch.from_numpy(rows), torch.from_numpy(keys_arr[pos])] = (
+                torch.from_numpy(probs_arr[pos])
             )
+        return target
+
+    def batch(self, idx, device, q_weight=0.0):
+        x = torch.from_numpy(self.states[idx].astype(np.float32) * self.inv_scales)
+        mask = np.unpackbits(self.legal_mask[idx], axis=1, bitorder="little")
+        mask = torch.from_numpy(mask[:, : self.num_keys].astype(bool))
+        target = self._sparse_to_dense(idx, self.pol_offsets, self.pol_keys, self.pol_probs, self.num_keys)
+        mmask = np.unpackbits(self.legal_mmask[idx], axis=1, bitorder="little")
+        mmask = torch.from_numpy(mmask[:, : self.num_mkeys].astype(bool))
+        mtarget = self._sparse_to_dense(idx, self.mpol_offsets, self.mpol_keys, self.mpol_probs, self.num_mkeys)
+        hm = self.has_marginal[idx]
+        has_msize = (hm & 1) != 0
+        has_melem = (hm & 2) != 0
         z = self.z[idx]
         if q_weight > 0:
             q = self.root_value[idx]
@@ -176,6 +208,10 @@ class Dataset:
             mask.to(device),
             target.to(device),
             torch.from_numpy(self.has_policy[idx]).to(device),
+            mmask.to(device),
+            mtarget.to(device),
+            torch.from_numpy(has_msize).to(device),
+            torch.from_numpy(has_melem).to(device),
             torch.from_numpy(np.asarray(z, dtype=np.float32)).to(device),
             torch.from_numpy(self.margin[idx] / 20.0).to(device),
         )
@@ -206,7 +242,7 @@ def select_files(data_dirs, window_games):
 
 
 class Net(nn.Module):
-    def __init__(self, state_dim, num_keys, hidden=(256, 128)):
+    def __init__(self, state_dim, num_keys, num_mkeys, hidden=(256, 128)):
         super().__init__()
         layers, width = [], state_dim
         for h in hidden:
@@ -214,13 +250,19 @@ class Net(nn.Module):
             width = h
         self.trunk = nn.ModuleList(layers)
         self.policy = nn.Linear(width, num_keys)
+        self.marginal = nn.Linear(width, num_mkeys)
         self.value = nn.Linear(width, 1)
         self.margin = nn.Linear(width, 1)
 
     def forward(self, x):
         for layer in self.trunk:
             x = F.relu(layer(x))
-        return self.policy(x), torch.tanh(self.value(x)).squeeze(-1), self.margin(x).squeeze(-1)
+        return (
+            self.policy(x),
+            self.marginal(x),
+            torch.tanh(self.value(x)).squeeze(-1),
+            self.margin(x).squeeze(-1),
+        )
 
 
 def json_default(o):
@@ -234,8 +276,12 @@ def export_model(net, encoding, out_dir, info, test_inputs=None):
     """model.json + model.bin (+ test_vectors.json) in the format of network.ts."""
     os.makedirs(out_dir, exist_ok=True)
     named = [(f"fc{i + 1}", layer, "relu") for i, layer in enumerate(net.trunk)]
-    named += [("policy", net.policy, "linear"), ("value", net.value, "linear"),
-              ("margin", net.margin, "linear")]
+    named += [
+        ("policy", net.policy, "linear"),
+        ("marginal", net.marginal, "linear"),
+        ("value", net.value, "linear"),
+        ("margin", net.margin, "linear"),
+    ]
     chunks, layers, offset = [], [], 0
     for name, layer, activation in named:
         w = layer.weight.detach().cpu().numpy().astype("<f4")  # (out, in), row-major
@@ -254,9 +300,15 @@ def export_model(net, encoding, out_dir, info, test_inputs=None):
         "numPlayers": encoding["numPlayers"],
         "stateDim": encoding["stateDim"],
         "keys": encoding["keys"],
+        "marginalKeys": encoding["marginalKeys"],
         "scales": encoding["scales"],
         "layers": layers,
-        "heads": {"policy": "policy", "value": "value", "margin": "margin"},
+        "heads": {
+            "policy": "policy",
+            "marginal": "marginal",
+            "value": "value",
+            "margin": "margin",
+        },
         "weightsFile": "model.bin",
         "numParams": int(params.size),
         "info": info,
@@ -267,11 +319,12 @@ def export_model(net, encoding, out_dir, info, test_inputs=None):
         net.eval()
         with torch.no_grad():
             x = torch.as_tensor(test_inputs, dtype=torch.float32)
-            logits, value, margin = net(x.to(next(net.parameters()).device))
+            logits, mlogits, value, margin = net(x.to(next(net.parameters()).device))
         with open(os.path.join(out_dir, "test_vectors.json"), "w") as f:
             json.dump({
                 "inputs": test_inputs.tolist(),
                 "logits": logits.cpu().numpy().tolist(),
+                "marginalLogits": mlogits.cpu().numpy().tolist(),
                 "value": value.cpu().numpy().tolist(),
                 "margin": margin.cpu().numpy().tolist(),
             }, f)
@@ -285,9 +338,16 @@ def load_exported(net, manifest_path):
                                       manifest["weightsFile"]), dtype="<f4")
     by_name = {l["name"]: l for l in manifest["layers"]}
     modules = [(f"fc{i + 1}", layer) for i, layer in enumerate(net.trunk)]
-    modules += [("policy", net.policy), ("value", net.value), ("margin", net.margin)]
+    modules += [
+        ("policy", net.policy),
+        ("marginal", net.marginal),
+        ("value", net.value),
+        ("margin", net.margin),
+    ]
     with torch.no_grad():
         for name, layer in modules:
+            if name not in by_name:
+                continue
             spec = by_name[name]
             if (spec["out"], spec["in"]) != tuple(layer.weight.shape):
                 raise ValueError(f"{manifest_path}: layer {name} has another shape")
@@ -310,34 +370,52 @@ def hidden_sizes_of(manifest_path):
 # ---------------------------------------------------------------------------
 
 
-def losses(net, batch, margin_weight):
-    x, mask, target, has_policy, z, margin = batch
-    logits, value, pred_margin = net(x)
-    # Masked softmax over the legal keys. A large finite fill (not -inf) keeps
-    # rows without any legal key (set-valued decisions) free of NaNs.
+def losses(net, batch, margin_weight, num_msizes=9):
+    x, mask, target, has_policy, mmask, mtarget, has_msize, has_melem, z, margin = batch
+    logits, mlogits, value, pred_margin = net(x)
+    # Masked softmax over the legal primary keys.
     logp = torch.log_softmax(logits.masked_fill(~mask, -1e9), dim=1)
-    # Targets are 0 outside the legal keys.
     ce_rows = -(target * logp).sum(dim=1)
     n_pol = has_policy.sum()
     policy_loss = (ce_rows * has_policy).sum() / n_pol.clamp(min=1)
+
+    # Marginal head: separate masked softmaxes for subset size and element choice.
+    s_logits = mlogits[:, :num_msizes]
+    s_mask = mmask[:, :num_msizes]
+    s_target = mtarget[:, :num_msizes]
+    s_logp = torch.log_softmax(s_logits.masked_fill(~s_mask, -1e9), dim=1)
+    s_ce = -(s_target * s_logp).sum(dim=1)
+    size_loss = (s_ce * has_msize).sum() / has_msize.sum().clamp(min=1)
+
+    e_logits = mlogits[:, num_msizes:]
+    e_mask = mmask[:, num_msizes:]
+    e_target = mtarget[:, num_msizes:]
+    e_logp = torch.log_softmax(e_logits.masked_fill(~e_mask, -1e9), dim=1)
+    e_ce = -(e_target * e_logp).sum(dim=1)
+    elem_loss = (e_ce * has_melem).sum() / has_melem.sum().clamp(min=1)
+
+    marginal_loss = 0.5 * size_loss + elem_loss
     value_loss = F.mse_loss(value, z)
     margin_loss = F.huber_loss(pred_margin, margin)
-    total = policy_loss + value_loss + margin_weight * margin_loss
-    return total, policy_loss, value_loss, margin_loss, logp, value
+    total = policy_loss + marginal_loss + value_loss + margin_weight * margin_loss
+    return total, policy_loss, marginal_loss, value_loss, margin_loss, logp, s_logp, e_logp, value
 
 
 @torch.no_grad()
 def evaluate(net, data, idx, device, batch_size=4096):
     net.eval()
-    sums = {"ce": 0.0, "kl": 0.0, "n_pol": 0, "mse": 0.0, "n": 0, "sign_ok": 0,
+    S = data.num_msizes
+    sums = {"ce": 0.0, "kl": 0.0, "n_pol": 0,
+            "mce": 0.0, "mkl": 0.0, "n_mpol": 0,
+            "mse": 0.0, "n": 0, "sign_ok": 0,
             "n_sign": 0, "end_ok": 0, "n_end": 0, "entropy": 0.0, "n_ent": 0}
     bins = np.linspace(-1, 1, 6)
     calib = [[0.0, 0] for _ in range(len(bins) - 1)]
     for s in range(0, len(idx), batch_size):
         b = idx[s : s + batch_size]
         batch = data.batch(b, device)
-        x, mask, target, has_policy, z, margin = batch
-        _, pl, vl, _, logp, value = losses(net, batch, 0.0)
+        x, mask, target, has_policy, mmask, mtarget, has_msize, has_melem, z, margin = batch
+        _, pl, mpl, vl, _, logp, s_logp, e_logp, value = losses(net, batch, 0.0, S)
         hp = has_policy.cpu().numpy()
         if hp.any():
             t = target[has_policy]
@@ -346,6 +424,13 @@ def evaluate(net, data, idx, device, batch_size=4096):
             sums["ce"] += float(ce.sum())
             sums["kl"] += float((ce - ent_t).sum())
             sums["n_pol"] += int(hp.sum())
+        if has_melem.any():
+            et = mtarget[has_melem, S:]
+            ece = -(et * e_logp[has_melem]).sum(dim=1)
+            eent = -(et * torch.log(et.clamp(min=1e-12))).sum(dim=1)
+            sums["mce"] += float(ece.sum())
+            sums["mkl"] += float((ece - eent).sum())
+            sums["n_mpol"] += int(has_melem.sum())
         multi = mask.sum(dim=1) > 1
         p = logp.exp().masked_fill(~mask, 0.0)
         ent = -(p * logp).sum(dim=1)
@@ -367,9 +452,12 @@ def evaluate(net, data, idx, device, batch_size=4096):
             calib[i][1] += 1
     net.train()
     n_pol = max(1, sums["n_pol"])
+    n_mpol = max(1, sums["n_mpol"])
     return {
         "policyCE": sums["ce"] / n_pol,
         "policyKL": sums["kl"] / n_pol,
+        "marginalCE": sums["mce"] / n_mpol,
+        "marginalKL": sums["mkl"] / n_mpol,
         "valueMSE": sums["mse"] / max(1, sums["n"]),
         "valueSignAcc": sums["sign_ok"] / max(1, sums["n_sign"]),
         "endgameSignAcc": sums["end_ok"] / max(1, sums["n_end"]),
@@ -401,20 +489,23 @@ def train(args):
         encoding = json.load(f)
     start = time.time()
     data = Dataset(files, encoding)
+    any_pol = data.has_policy | (data.has_marginal != 0)
     print(f"Loaded {len(data)} positions from {num_games} games in {len(files)} files "
-          f"({time.time() - start:.1f}s); {data.has_policy.mean() * 100:.0f}% with a policy target")
+          f"({time.time() - start:.1f}s); {any_pol.mean() * 100:.0f}% with a policy target "
+          f"({data.has_policy.mean() * 100:.0f}% primary, {(data.has_marginal != 0).mean() * 100:.0f}% marginal)")
 
     hidden = tuple(int(h) for h in args.hidden.split(","))
     if args.init:
         hidden = hidden_sizes_of(args.init)
-    net = Net(encoding["stateDim"], len(encoding["keys"]), hidden).to(device)
+    net = Net(encoding["stateDim"], len(encoding["keys"]),
+              len(encoding["marginalKeys"]), hidden).to(device)
     if args.init:
         load_exported(net, args.init)
         print(f"Initialized from {args.init}")
 
     if args.overfit:
         train_idx = rng.choice(len(data), size=min(args.overfit, len(data)), replace=False)
-        train_idx = train_idx[data.has_policy[train_idx]] if data.has_policy[train_idx].any() else train_idx
+        train_idx = train_idx[any_pol[train_idx]] if any_pol[train_idx].any() else train_idx
         held_idx = train_idx
     else:
         train_idx, held_idx = split_by_game(data, args.holdout, rng)
@@ -423,14 +514,15 @@ def train(args):
 
     steps = 0
     stats = []
+    S = data.num_msizes
     if args.overfit:
         batch = data.batch(train_idx, device, args.q_weight)
         for steps in range(1, args.steps + 1):
-            total, pl, vl, ml, _, _ = losses(net, batch, args.margin_weight)
+            total, pl, mpl, vl, ml, _, _, _, _ = losses(net, batch, args.margin_weight, S)
             opt.zero_grad()
             total.backward()
             opt.step()
-        stats.append((pl.item(), vl.item(), ml.item()))
+        stats.append((pl.item(), mpl.item(), vl.item(), ml.item()))
     else:
         for epoch in range(args.epochs):
             perm = rng.permutation(train_idx)
@@ -438,24 +530,25 @@ def train(args):
                 b = perm[s : s + args.batch]
                 if len(b) < args.batch // 4 and s > 0:
                     break
-                total, pl, vl, ml, _, _ = losses(net, data.batch(b, device, args.q_weight),
-                                                 args.margin_weight)
+                total, pl, mpl, vl, ml, _, _, _, _ = losses(
+                    net, data.batch(b, device, args.q_weight), args.margin_weight, S
+                )
                 opt.zero_grad()
                 total.backward()
                 opt.step()
                 steps += 1
-                stats.append((pl.item(), vl.item(), ml.item()))
+                stats.append((pl.item(), mpl.item(), vl.item(), ml.item()))
             n = max(1, len(stats) // (epoch + 1))
             recent = np.mean(stats[-n:], axis=0)
             print(f"epoch {epoch + 1}: {steps} steps, train policy CE {recent[0]:.3f} "
-                  f"value MSE {recent[1]:.3f} margin {recent[2]:.3f}")
+                  f"marginal CE {recent[1]:.3f} value MSE {recent[2]:.3f} margin {recent[3]:.3f}")
 
     after = evaluate(net, data, held_idx, device) if len(held_idx) else None
     metrics = {
         "positions": len(data), "games": num_games, "files": len(files),
         "trainPositions": int(len(train_idx)), "heldOutPositions": int(len(held_idx)),
         "steps": steps, "seconds": time.time() - start, "args": vars(args),
-        "train": dict(zip(["policyCE", "valueMSE", "marginHuber"],
+        "train": dict(zip(["policyCE", "marginalCE", "valueMSE", "marginHuber"],
                           np.mean(stats[-max(1, len(stats) // 10):], axis=0).tolist()))
         if stats else None,
         "heldOutBefore": before, "heldOut": after,
@@ -463,13 +556,16 @@ def train(args):
     if after:
         label = "fit positions" if args.overfit else "held-out"
         print(f"{label}: policy CE {before['policyCE']:.3f} -> {after['policyCE']:.3f} "
-              f"(KL {after['policyKL']:.3f}), value MSE {before['valueMSE']:.3f} -> "
-              f"{after['valueMSE']:.3f}, sign acc {after['valueSignAcc']:.3f} "
-              f"(endgame {after['endgameSignAcc']:.3f}), policy entropy {after['policyEntropy']:.3f}")
+              f"(KL {after['policyKL']:.3f}), marginal CE {before['marginalCE']:.3f} -> "
+              f"{after['marginalCE']:.3f} (KL {after['marginalKL']:.3f}), "
+              f"value MSE {before['valueMSE']:.3f} -> {after['valueMSE']:.3f}, "
+              f"sign acc {after['valueSignAcc']:.3f} (endgame {after['endgameSignAcc']:.3f}), "
+              f"policy entropy {after['policyEntropy']:.3f}")
         print("calibration (predicted v -> mean z): " + ", ".join(
             f"{c['v']}: {c['meanZ']:+.2f} (n={c['n']})" for c in after["calibration"]))
     if args.overfit:
-        ok = after["policyKL"] < 0.05 and after["valueMSE"] < 0.05
+        ok = (after["policyKL"] < 0.05 and after["marginalKL"] < 0.05
+              and after["valueMSE"] < 0.05)
         print("OVERFIT TEST " + ("PASSED" if ok else "FAILED"))
         if not ok:
             sys.exit(1)
@@ -489,7 +585,8 @@ def train(args):
 def random_init(args, encoding):
     torch.manual_seed(args.seed)
     hidden = tuple(int(h) for h in args.hidden.split(","))
-    net = Net(encoding["stateDim"], len(encoding["keys"]), hidden)
+    net = Net(encoding["stateDim"], len(encoding["keys"]),
+              len(encoding["marginalKeys"]), hidden)
     rng = np.random.default_rng(args.seed)
     # Sparse non-negative counts like real positions, plus a dense row.
     raw = rng.integers(0, 4, size=(8, encoding["stateDim"])) * (rng.random((8, encoding["stateDim"])) < 0.1)

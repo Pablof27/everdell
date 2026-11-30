@@ -9,8 +9,13 @@ import {
 import {
   ACTION_KEYS,
   ACTION_KEY_INDEX,
+  MARGINAL_KEYS,
+  MARGINAL_KEY_INDEX,
   NUM_ACTION_KEYS,
+  NUM_MARGINAL_KEYS,
+  NUM_MARGINAL_SIZES,
   actionKey,
+  marginalMove,
 } from "./actionKey";
 import { getLegalMoves } from "./legalMoves";
 import { randomPlayPositions } from "./botTestHelpers";
@@ -128,5 +133,64 @@ describe("actionKey", () => {
     expect(actionKey(gameState, visit(opponent.playerId))).to.be(
       "VISIT:Inn:opp"
     );
+  });
+
+  it("decomposes set-valued moves into size and normalized marginal element weights", () => {
+    expect(NUM_MARGINAL_KEYS).to.be(258);
+    expect(new Set(MARGINAL_KEYS).size).to.be(NUM_MARGINAL_KEYS);
+
+    const gs = testInitialGameState({
+      cardsInHand: [CardName.FARM, CardName.FARM, CardName.KING],
+    });
+    const discard = marginalMove(gs, {
+      inputType: GameInputType.DISCARD_CARDS,
+      prevInputType: GameInputType.PLACE_WORKER,
+      minCards: 2,
+      maxCards: 3,
+      clientOptions: {
+        cardsToDiscard: [CardName.FARM, CardName.FARM, CardName.KING],
+      },
+    });
+    expect(discard).to.not.be(null);
+    expect(discard!.sizeKey).to.be(MARGINAL_KEY_INDEX.get("SIZE:3"));
+    const wMap = new Map(discard!.elemWeights);
+    expect(
+      Math.abs((wMap.get(MARGINAL_KEY_INDEX.get("DROP:Farm")!) || 0) - 2 / 3) <
+        1e-9
+    ).to.be(true);
+    expect(
+      Math.abs((wMap.get(MARGINAL_KEY_INDEX.get("DROP:King")!) || 0) - 1 / 3) <
+        1e-9
+    ).to.be(true);
+
+    const postGive = marginalMove(gs, {
+      inputType: GameInputType.SELECT_CARDS,
+      prevInputType: GameInputType.VISIT_DESTINATION_CARD,
+      cardContext: CardName.POST_OFFICE,
+      cardOptions: [CardName.FARM, CardName.KING],
+      minToSelect: 2,
+      maxToSelect: 2,
+      clientOptions: { selectedCards: [CardName.FARM, CardName.KING] },
+    });
+    expect(
+      postGive!.elemWeights.every(
+        ([idx]) =>
+          idx >= NUM_MARGINAL_SIZES && MARGINAL_KEYS[idx].startsWith("GIVE:")
+      )
+    ).to.be(true);
+
+    const gainRes = marginalMove(gs, {
+      inputType: GameInputType.SELECT_RESOURCES,
+      prevInputType: GameInputType.PLACE_WORKER,
+      toSpend: false,
+      minResources: 3,
+      maxResources: 3,
+      clientOptions: {
+        resources: { [ResourceType.PEBBLE]: 2, [ResourceType.RESIN]: 1 },
+      },
+    });
+    expect(gainRes!.sizeKey).to.be(MARGINAL_KEY_INDEX.get("SIZE:3"));
+    const rSum = gainRes!.elemWeights.reduce((s, [, w]) => s + w, 0);
+    expect(Math.abs(rSum - 1) < 1e-9).to.be(true);
   });
 });

@@ -10,9 +10,9 @@ import { vocabularyKey } from "./actionKey";
 import { Weights, evaluate } from "./evaluations";
 import { GreedyBot } from "./greedyBot";
 
-// For set-valued decisions the enumerator samples this many subsets: 20 covers
-// every 3-resource split C(6,3)=20 without dropping options, while bounding the tree.
-export const SEARCH_MAX_PER_INPUT = 20;
+// For set-valued decisions the enumerator samples this many subsets: 28 covers
+// every Meadow pair C(8,2)=28 and every 3-resource split C(6,3)=20 without dropping options.
+export const SEARCH_MAX_PER_INPUT = 28;
 
 // V(me) - V(opponent) counts the points margin twice (own points and the
 // "best opponent's points" feature, 12 VP per unit), so 10/6 ≈ a 10 VP margin.
@@ -190,15 +190,19 @@ export class LinearEvaluator implements Evaluator<GameState, GameInput> {
     } else {
       values = linearValues(leaf, this.valueWeights, this.temperature);
     }
-    return { priors: this.priors(s, legal), values };
+    const { priors, unkeyedPriors } = this.priors(s, legal);
+    return { priors, values, unkeyedPriors };
   }
 
-  private priors(s: GameState, legal: GameInput[]): number[] {
+  private priors(
+    s: GameState,
+    legal: GameInput[]
+  ): { priors: number[]; unkeyedPriors: boolean } {
     const wanted =
       this.greedyPriors === "all" ||
       (this.greedyPriors === "pending" && s.pendingGameInputs.length > 0);
     if (!wanted || legal.length < 2) {
-      return legal.map(() => 1);
+      return { priors: legal.map(() => 1), unkeyedPriors: false };
     }
     const mover = s.activePlayerId;
     const scores = legal.map((move) => {
@@ -213,10 +217,13 @@ export class LinearEvaluator implements Evaluator<GameState, GameInput> {
     });
     const best = Math.max(...scores.map((x) => (x === null ? -Infinity : x)));
     if (!Number.isFinite(best)) {
-      return legal.map(() => 1);
+      return { priors: legal.map(() => 1), unkeyedPriors: false };
     }
-    return scores.map((x) =>
-      x === null ? 0 : Math.exp((x - best) / this.priorTemperature)
-    );
+    return {
+      priors: scores.map((x) =>
+        x === null ? 0 : Math.exp((x - best) / this.priorTemperature)
+      ),
+      unkeyedPriors: true,
+    };
   }
 }

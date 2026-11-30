@@ -5,11 +5,13 @@ import { GameInput } from "../model/types";
 import { Rng, random, withRng } from "../model/random";
 import { Bot } from "./bot";
 import { determinize } from "./determinize";
-import { Evaluator, runMcts, sampleIndex, visitPolicy } from "./mcts";
+import { encodeStateRaw } from "./encodeState";
+import { Evaluator, MctsNode, runMcts, sampleIndex, visitPolicy } from "./mcts";
 import { EverdellSearchGame, SEARCH_MAX_PER_INPUT } from "./everdellGame";
 
 export const DEFAULT_SIMULATIONS = 200;
 export const DEFAULT_C_PUCT = 1.5;
+export const DEFAULT_FPU_REDUCTION = 0.15;
 
 export type MctsBotOptions = {
   name?: string;
@@ -20,6 +22,8 @@ export type MctsBotOptions = {
   determinizations?: number;
   cPuct?: number;
   fpuValue?: "parent" | "zero";
+  fpuReduction?: number;
+  reuseTree?: boolean;
   maxPerInput?: number;
 };
 
@@ -35,8 +39,10 @@ export type MctsSearch = {
   // The root moves, as passed in.
   moves: GameInput[];
   keys: (string | null)[];
-  // Summed over determinizations.
+  // Summed over determinizations (including reused subtree visits when active).
   visits: number[];
+  // Number of determinizations that reused a matching child subtree from the prior decision.
+  reusedTrees?: number;
   // Mean value of each move for the player to move (null: never visited).
   moveValues: (number | null)[];
   // Mean value per seat at the root, averaged over determinizations.
@@ -44,6 +50,18 @@ export type MctsSearch = {
   // Seat to move.
   player: number;
 };
+
+function sameUint8(a: Uint8Array, b: Uint8Array): boolean {
+  if (a.length !== b.length) {
+    return false;
+  }
+  for (let i = 0; i < a.length; i++) {
+    if (a[i] !== b[i]) {
+      return false;
+    }
+  }
+  return true;
+}
 
 export class MctsBot implements Bot {
   readonly name: string;
@@ -53,7 +71,10 @@ export class MctsBot implements Bot {
   private readonly determinizations: number;
   private readonly cPuct: number;
   private readonly fpuValue: "parent" | "zero";
+  private readonly fpuReduction: number;
+  private readonly reuseTree: boolean;
   private readonly maxPerInput: number;
+  private prevRoots: MctsNode<GameState, GameInput>[] = [];
 
   constructor({
     name = "MCTS",
@@ -63,6 +84,8 @@ export class MctsBot implements Bot {
     determinizations = 1,
     cPuct = DEFAULT_C_PUCT,
     fpuValue = "parent",
+    fpuReduction = DEFAULT_FPU_REDUCTION,
+    reuseTree = true,
     maxPerInput = SEARCH_MAX_PER_INPUT,
   }: MctsBotOptions) {
     this.name = name;
@@ -72,7 +95,47 @@ export class MctsBot implements Bot {
     this.determinizations = determinizations;
     this.cPuct = cPuct;
     this.fpuValue = fpuValue;
+    this.fpuReduction = fpuReduction;
+    this.reuseTree = reuseTree;
     this.maxPerInput = maxPerInput;
+  }
+
+  private findReusableSubtree(
+    prevRoot: MctsNode<GameState, GameInput> | undefined,
+    seat: number,
+    targetObs: Uint8Array,
+    legalJson: string[]
+  ): MctsNode<GameState, GameInput> | undefined {
+    if (!prevRoot || !prevRoot.expanded) {
+      return undefined;
+    }
+    for (let i = 0; i < prevRoot.children.length; i++) {
+      const child = prevRoot.children[i];
+      if (
+        !child ||
+        !child.expanded ||
+        child.dead ||
+        child.terminal ||
+        child.player !== seat ||
+        child.actions.length !== legalJson.length
+      ) {
+        continue;
+      }
+      if (!sameUint8(encodeStateRaw(child.state, seat), targetObs)) {
+        continue;
+      }
+      let actionsMatch = true;
+      for (let j = 0; j < legalJson.length; j++) {
+        if (JSON.stringify(child.actions[j]) !== legalJson[j]) {
+          actionsMatch = false;
+          break;
+        }
+      }
+      if (actionsMatch) {
+        return child;
+      }
+    }
+    return undefined;
   }
 
   chooseMove(gameState: GameState, legalMoves: GameInput[]): GameInput {
@@ -107,12 +170,33 @@ export class MctsBot implements Bot {
     const rootValue = gameState.players.map(() => 0);
     let keys: (string | null)[] = legalMoves.map(() => null);
     let player = gameState.players.findIndex((p) => p.playerId === me);
+    const targetObs =
+      this.reuseTree && this.prevRoots.length > 0 && player >= 0
+        ? encodeStateRaw(gameState, player)
+        : null;
+    const legalJson = targetObs ? legalMoves.map((m) => JSON.stringify(m)) : [];
+    const nextRoots: MctsNode<GameState, GameInput>[] = [];
+    let reusedTrees = 0;
 
     // Engine randomness during the search (eg. reshuffling the discard pile)
     // must come from the bot, not from the game being played.
     withRng(this.rng, () => {
       for (let k = 0; k < determinizations; k++) {
-        const root = determinize(gameState, me, this.rng);
+        const reused =
+          targetObs && k < this.prevRoots.length
+            ? this.findReusableSubtree(
+                this.prevRoots[k],
+                player,
+                targetObs,
+                legalJson
+              )
+            : undefined;
+        if (reused) {
+          reusedTrees++;
+        }
+        const root = reused
+          ? reused.state
+          : determinize(gameState, me, this.rng);
         const game = new EverdellSearchGame(root, {
           rng: this.rng,
           maxPerInput: this.maxPerInput,
@@ -121,11 +205,14 @@ export class MctsBot implements Bot {
           simulations,
           cPuct: this.cPuct,
           fpuValue: this.fpuValue,
+          fpuReduction: this.fpuReduction,
           rootDirichletAlpha: dirichletAlpha,
           rootDirichletEpsilon: dirichletEpsilon,
           rng: this.rng,
           rootActions: legalMoves,
+          reuseRoot: reused,
         });
+        nextRoots.push(result.rootNode);
         keys = result.keys;
         player = result.player;
         result.visits.forEach((n, i) => {
@@ -140,11 +227,13 @@ export class MctsBot implements Bot {
         });
       }
     });
+    this.prevRoots = this.reuseTree ? nextRoots : [];
 
     return {
       moves: legalMoves,
       keys,
       visits,
+      reusedTrees,
       moveValues: visits.map((n, i) => (n > 0 ? valueSums[i] / n : null)),
       rootValue,
       player,

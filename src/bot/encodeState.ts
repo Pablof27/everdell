@@ -4,9 +4,11 @@
 // network. Never encodes hidden information: other players' hands, the deck
 // and the discard pile only contribute their sizes.
 import { GameState } from "../model/gameState";
+import { Card } from "../model/card";
 import { Player } from "../model/player";
 import {
   CardName,
+  CardType,
   EventName,
   GameInputMultiStep,
   GameInputType,
@@ -26,6 +28,18 @@ const STATUSES = [
   PlayerStatus.GAME_ENDED,
 ];
 const RESOURCES = Object.values(ResourceType);
+const STORED_RESOURCES = [
+  ResourceType.TWIG,
+  ResourceType.RESIN,
+  ResourceType.PEBBLE,
+  ResourceType.BERRY,
+] as const;
+const DECISION_FLAGS = [
+  "toSpend",
+  "startingResources",
+  "mustSelectOne",
+  "fromDeckOption",
+] as const;
 const PENDING_TYPES: (GameInputMultiStep["inputType"] | "none")[] = [
   "none",
   GameInputType.SELECT_CARDS,
@@ -60,11 +74,33 @@ function playerBlocks(prefix: string, withHand: boolean): Block[] {
     { name: `${prefix}.resources`, size: 6, scale: 10, labels: RESOURCES },
     { name: `${prefix}.city`, size: CARDS.length, scale: 3, labels: CARDS },
     {
+      name: `${prefix}.unoccupiedConstructions`,
+      size: CARDS.length,
+      scale: 3,
+      labels: CARDS,
+    },
+    {
+      name: `${prefix}.openDestinations`,
+      size: CARDS.length,
+      scale: 2,
+      labels: CARDS,
+    },
+    {
       name: `${prefix}.citySize`,
       size: 3,
       scale: 15,
       labels: ["occupiedSpaces", "critters", "constructions"],
     },
+    { name: `${prefix}.storedVP`, size: 1, scale: 12 },
+    {
+      name: `${prefix}.storedResources`,
+      size: STORED_RESOURCES.length,
+      scale: 6,
+      labels: [...STORED_RESOURCES],
+    },
+    { name: `${prefix}.dungeonUsed`, size: 1, scale: 2 },
+    { name: `${prefix}.permanentWorkers`, size: 1, scale: 4 },
+    { name: `${prefix}.productionsLeft`, size: 1, scale: 2 },
     ...(withHand
       ? [
           {
@@ -85,7 +121,13 @@ function playerBlocks(prefix: string, withHand: boolean): Block[] {
 }
 
 const BOARD_BLOCKS: Block[] = [
-  { name: "board.meadow", size: CARDS.length, scale: 3, labels: CARDS },
+  { name: "board.meadow", size: CARDS.length, scale: 4, labels: CARDS },
+  {
+    name: "board.presentLocations",
+    size: LOCATIONS.length,
+    scale: 1,
+    labels: LOCATIONS,
+  },
   {
     name: "board.myWorkers",
     size: LOCATIONS.length,
@@ -127,6 +169,18 @@ const BOARD_BLOCKS: Block[] = [
     scale: 8,
     labels: ["min", "max"],
   },
+  {
+    name: "decision.cardOptions",
+    size: CARDS.length,
+    scale: 4,
+    labels: CARDS,
+  },
+  {
+    name: "decision.flags",
+    size: DECISION_FLAGS.length,
+    scale: 1,
+    labels: [...DECISION_FLAGS],
+  },
 ];
 
 function layout(numPlayers: number): Block[] {
@@ -162,6 +216,21 @@ const PLAYER_BLOCK_SIZE = playerBlocks("x", false).reduce(
   0
 );
 
+function productionsRemaining(player: Player): number {
+  if (player.getStatus() === PlayerStatus.GAME_ENDED) {
+    return 0;
+  }
+  switch (player.currentSeason) {
+    case Season.WINTER:
+      return 2;
+    case Season.SPRING:
+    case Season.SUMMER:
+      return 1;
+    case Season.AUTUMN:
+      return 0;
+  }
+}
+
 function writePlayer(
   out: Uint8Array,
   offset: number,
@@ -182,13 +251,59 @@ function writePlayer(
   put(o++, player.getPoints(gameState));
   RESOURCES.forEach((r, i) => put(o + i, player.getNumResourcesByType(r)));
   o += RESOURCES.length;
-  player.forEachPlayedCard(({ cardName }) => {
-    out[o + CARD_INDEX.get(cardName)!]++;
+
+  const cityOffset = o;
+  const unoccOffset = cityOffset + CARDS.length;
+  const openDestOffset = unoccOffset + CARDS.length;
+  let storedVP = 0;
+  const storedRes = [0, 0, 0, 0];
+  let dungeonUsed = 0;
+
+  player.forEachPlayedCard((info) => {
+    const { cardName, usedForCritter, workers, resources, pairedCards } = info;
+    const cIdx = CARD_INDEX.get(cardName)!;
+    out[cityOffset + cIdx]++;
+    const card = Card.fromName(cardName);
+    if (card.isConstruction && !usedForCritter) {
+      out[unoccOffset + cIdx]++;
+    }
+    if (card.cardType === CardType.DESTINATION) {
+      const maxSpots = card.getNumWorkerSpotsForPlayer(player);
+      const freeSpots = Math.max(0, maxSpots - (workers ? workers.length : 0));
+      if (freeSpots > 0) {
+        out[openDestOffset + cIdx] += freeSpots;
+      }
+    }
+    if (resources) {
+      storedVP += resources[ResourceType.VP] || 0;
+      STORED_RESOURCES.forEach((r, rIdx) => {
+        storedRes[rIdx] += resources[r] || 0;
+      });
+    }
+    if (cardName === CardName.DUNGEON && pairedCards) {
+      dungeonUsed += pairedCards.length;
+    }
   });
-  o += CARDS.length;
+  (Object.keys(player.claimedEvents) as EventName[]).forEach((evName) => {
+    const evInfo = player.claimedEvents[evName];
+    if (evInfo && evInfo.storedResources) {
+      storedVP += evInfo.storedResources[ResourceType.VP] || 0;
+      STORED_RESOURCES.forEach((r, rIdx) => {
+        storedRes[rIdx] += evInfo.storedResources![r] || 0;
+      });
+    }
+  });
+  o = openDestOffset + CARDS.length;
+
   put(o++, player.getNumOccupiedSpacesInCity());
   put(o++, player.getNumPlayedCritters());
   put(o++, player.getNumPlayedConstructions());
+  put(o++, Math.min(36, storedVP));
+  storedRes.forEach((val, i) => put(o + i, Math.min(18, val)));
+  o += STORED_RESOURCES.length;
+  put(o++, dungeonUsed);
+  put(o++, player.getNumPermanentWorkers());
+  put(o++, productionsRemaining(player));
   if (withHand) {
     player.getCardsInHand().forEach((cardName) => {
       out[o + CARD_INDEX.get(cardName)!]++;
@@ -224,17 +339,21 @@ export function encodeStateRaw(gameState: GameState, seat: number): Uint8Array {
     out[o + CARD_INDEX.get(cardName)!]++;
   });
   o += CARDS.length;
+  const presentLocOffset = o;
+  const myWorkersOffset = presentLocOffset + LOCATIONS.length;
+  const otherWorkersOffset = myWorkersOffset + LOCATIONS.length;
   (Object.keys(gameState.locationsMap) as LocationName[]).forEach((loc) => {
     const idx = LOCATION_INDEX.get(loc)!;
+    out[presentLocOffset + idx] = 1;
     gameState.locationsMap[loc]!.forEach((playerId) => {
       if (playerId === me.playerId) {
-        out[o + idx]++;
+        out[myWorkersOffset + idx]++;
       } else {
-        out[o + LOCATIONS.length + idx]++;
+        out[otherWorkersOffset + idx]++;
       }
     });
   });
-  o += 2 * LOCATIONS.length;
+  o = otherWorkersOffset + LOCATIONS.length;
   (Object.keys(gameState.eventsMap) as EventName[]).forEach((event) => {
     if (!gameState.eventsMap[event]) {
       put(o + EVENT_INDEX.get(event)!, 1);
@@ -268,6 +387,58 @@ export function encodeStateRaw(gameState: GameState, seat: number): Uint8Array {
   const [min, max] = pending ? selectionBounds(pending) : [0, 0];
   put(o++, min);
   put(o++, max);
+  if (pending) {
+    if (pending.inputType === GameInputType.SELECT_CARDS) {
+      pending.cardOptions.forEach((c) => {
+        const idx = CARD_INDEX.get(c);
+        if (idx !== undefined && out[o + idx] < 12) {
+          out[o + idx]++;
+        }
+      });
+    } else if (pending.inputType === GameInputType.SELECT_CARDS_WITH_SOURCE) {
+      pending.cardOptions.forEach((opt) => {
+        if (opt !== "FROM_DECK") {
+          const idx = CARD_INDEX.get(opt.card);
+          if (idx !== undefined && out[o + idx] < 12) {
+            out[o + idx]++;
+          }
+        }
+      });
+    } else if (pending.inputType === GameInputType.SELECT_PLAYED_CARDS) {
+      pending.cardOptions.forEach((opt) => {
+        const idx = CARD_INDEX.get(opt.cardName);
+        if (idx !== undefined && out[o + idx] < 12) {
+          out[o + idx]++;
+        }
+      });
+    }
+  }
+  o += CARDS.length;
+  if (pending) {
+    if (
+      pending.inputType === GameInputType.SELECT_RESOURCES &&
+      pending.toSpend
+    ) {
+      out[o] = 1;
+    }
+    if (pending.startingResourcesContext) {
+      out[o + 1] = 1;
+    }
+    if (
+      (pending.inputType === GameInputType.SELECT_PLAYER ||
+        pending.inputType === GameInputType.SELECT_WORKER_PLACEMENT) &&
+      pending.mustSelectOne
+    ) {
+      out[o + 2] = 1;
+    }
+    if (
+      pending.inputType === GameInputType.SELECT_CARDS_WITH_SOURCE &&
+      pending.cardOptions.indexOf("FROM_DECK") !== -1
+    ) {
+      out[o + 3] = 1;
+    }
+  }
+  o += DECISION_FLAGS.length;
   return out;
 }
 

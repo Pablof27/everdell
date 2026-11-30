@@ -362,5 +362,47 @@ describe("mcts", () => {
       expect(Math.abs(d.reduce((a, b) => a + b, 0) - 1) < 1e-9).to.be(true);
       d.forEach((x) => expect(x >= 0).to.be(true));
     });
+
+    it("normalizePriors preserves unkeyed priors when unkeyedPriors is true", () => {
+      const p = normalizePriors([3, 1], [null, null], true);
+      expect(p).to.eql([0.75, 0.25]);
+      expect(normalizePriors([0, 0], [null, null], true)).to.eql([0.5, 0.5]);
+    });
+
+    it("fpuReduction focuses search on high-prior branches and reuseRoot accumulates visits", () => {
+      const game = new TicTacToe();
+      const s = board("... ... ...", 0);
+      const skewed: Evaluator<Board, number> = {
+        evaluate: (_st, legal) => ({
+          priors: legal.map((_, i) => (i === 4 ? 0.6 : 0.05)),
+          values: [0.5, -0.5],
+        }),
+      };
+      const noRed = runMcts(game, skewed, s, {
+        simulations: 30,
+        cPuct: 1.2,
+        fpuReduction: 0,
+        rng: createSeededRng(7),
+      });
+      const withRed = runMcts(game, skewed, s, {
+        simulations: 30,
+        cPuct: 1.2,
+        fpuReduction: 0.35,
+        rng: createSeededRng(7),
+      });
+      expect(withRed.visits[4] >= noRed.visits[4]).to.be(true);
+
+      const child = withRed.rootNode.children[4]!;
+      expect(child).to.not.be(null);
+      const prevN = child.N;
+      const sChild = game.apply(s, 4);
+      const cont = runMcts(game, skewed, sChild, {
+        simulations: 20,
+        cPuct: 1.2,
+        rng: createSeededRng(8),
+        reuseRoot: child,
+      });
+      expect(cont.rootNode.N).to.be(prevN + 20);
+    });
   });
 });

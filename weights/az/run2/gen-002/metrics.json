@@ -1,0 +1,113 @@
+{
+ "positions": 459025,
+ "games": 3900,
+ "files": 663,
+ "trainPositions": 436026,
+ "heldOutPositions": 22999,
+ "steps": 852,
+ "seconds": 9.50844693183899,
+ "args": {
+  "data": [
+   "data/az/run2"
+  ],
+  "encoding": null,
+  "window": 4000,
+  "out": "weights/az/run2/gen-002",
+  "init": "weights/az/run2/gen-001/model.json",
+  "hidden": "256,128",
+  "epochs": 2,
+  "batch": 1024,
+  "lr": 0.001,
+  "wd": 0.0001,
+  "margin_weight": 0.5,
+  "q_weight": 0.25,
+  "holdout": 0.05,
+  "seed": 3,
+  "device": "cpu",
+  "tag": "run2/gen-002",
+  "overfit": 0,
+  "steps": 200,
+  "random_init": false,
+  "export_fixture": null
+ },
+ "train": {
+  "policyCE": 1.824162953040179,
+  "marginalCE": 1.8325280974893008,
+  "valueMSE": 0.24733496413511388,
+  "marginHuber": 0.08116628028014126
+ },
+ "heldOutBefore": {
+  "policyCE": 1.8473650212137047,
+  "policyKL": 0.3352719402706771,
+  "marginalCE": 1.3704705005242013,
+  "marginalKL": 0.11707504880784754,
+  "valueMSE": 0.43154148101972506,
+  "valueSignAcc": 0.8497198166072338,
+  "endgameSignAcc": 0.9253187613843351,
+  "policyEntropy": 1.8391715614531332,
+  "calibration": [
+   {
+    "v": "[-1.0,-0.6)",
+    "meanZ": -0.8607430875576036,
+    "n": 6944
+   },
+   {
+    "v": "[-0.6,-0.2)",
+    "meanZ": -0.4669158878504673,
+    "n": 2675
+   },
+   {
+    "v": "[-0.2,0.2)",
+    "meanZ": -0.07228915662650602,
+    "n": 2324
+   },
+   {
+    "v": "[0.2,0.6)",
+    "meanZ": 0.30396975425330813,
+    "n": 2645
+   },
+   {
+    "v": "[0.6,1.0)",
+    "meanZ": 0.8145285935085008,
+    "n": 8411
+   }
+  ]
+ },
+ "heldOut": {
+  "policyCE": 1.8303463921422316,
+  "policyKL": 0.31825344237861475,
+  "marginalCE": 1.3696664050681138,
+  "marginalKL": 0.11627096602517278,
+  "valueMSE": 0.5847901696303371,
+  "valueSignAcc": 0.7859028388829713,
+  "endgameSignAcc": 0.8777322404371585,
+  "policyEntropy": 1.8113454156215105,
+  "calibration": [
+   {
+    "v": "[-1.0,-0.6)",
+    "meanZ": -0.7596585804132974,
+    "n": 6678
+   },
+   {
+    "v": "[-0.6,-0.2)",
+    "meanZ": -0.2770532252379274,
+    "n": 2837
+   },
+   {
+    "v": "[-0.2,0.2)",
+    "meanZ": -0.04983748645720477,
+    "n": 2769
+   },
+   {
+    "v": "[0.2,0.6)",
+    "meanZ": 0.22459705676243868,
+    "n": 2854
+   },
+   {
+    "v": "[0.6,1.0)",
+    "meanZ": 0.7145401348428954,
+    "n": 7861
+   }
+  ]
+ }
+}

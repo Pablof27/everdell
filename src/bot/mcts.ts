@@ -23,10 +23,13 @@ export interface SearchGame<S, A> {
 export type Evaluation = {
   // Aligned with `legal`. Keyed actions share a probability mass of 1 (actions
   // with the same key split their key's probability); entries of null-keyed
-  // actions are ignored, the search gives those 1/n each.
+  // actions are ignored and receive 1/n each unless `unkeyedPriors` is true.
   priors: number[];
   // Per seat, in [-1, 1].
   values: number[];
+  // When true, `priors` already carries valid weights for null-keyed actions
+  // (eg. from a marginal policy head or 1-ply heuristic priors).
+  unkeyedPriors?: boolean;
 };
 
 export interface Evaluator<S, A> {
@@ -36,7 +39,7 @@ export interface Evaluator<S, A> {
   beginSearch?(root: S): void;
 }
 
-export type MctsOptions<A = unknown> = {
+export type MctsOptions<A = unknown, S = unknown> = {
   simulations: number;
   // 1.5 to start, tune in [1, 2.5].
   cPuct: number;
@@ -45,13 +48,18 @@ export type MctsOptions<A = unknown> = {
   rootDirichletEpsilon?: number;
   // Q of unvisited children: the evaluator's value at the parent (default) or 0.
   fpuValue?: "parent" | "zero";
+  // KataGo-style FPU reduction: V_parent - fpuReduction * sqrt(visitedPriorSum).
+  fpuReduction?: number;
   rng: Rng;
   // Actions at the root instead of game.legalActions(root), e.g. the exact
   // moves the caller has to choose from.
   rootActions?: A[];
+  // Previously searched child node matching rootState & rootActions, reused across
+  // consecutive decisions.
+  reuseRoot?: MctsNode<S, A>;
 };
 
-export type MctsResult<A> = {
+export type MctsResult<A, S = unknown> = {
   // Aligned with the root actions.
   actions: A[];
   keys: (string | null)[];
@@ -68,9 +76,11 @@ export type MctsResult<A> = {
   rootVisits: Map<string, number>;
   // Seat to move at the root (-1 when the root is terminal).
   player: number;
+  // Root tree node, exposed for optional intra-turn subtree reuse.
+  rootNode: MctsNode<S, A>;
 };
 
-class Node<S, A> {
+export class MctsNode<S, A> {
   readonly state: S;
   readonly player: number;
   readonly terminal: boolean;
@@ -83,8 +93,9 @@ class Node<S, A> {
   value: number[] = [];
   actions: A[] = [];
   keys: (string | null)[] = [];
+  rawPriors: number[] = [];
   priors: number[] = [];
-  children: (Node<S, A> | null)[] = [];
+  children: (MctsNode<S, A> | null)[] = [];
   invalid: boolean[] = [];
 
   constructor(game: SearchGame<S, A>, state: S) {
@@ -102,20 +113,22 @@ export function runMcts<S, A>(
   game: SearchGame<S, A>,
   evaluator: Evaluator<S, A>,
   rootState: S,
-  opts: MctsOptions<A>
-): MctsResult<A> {
+  opts: MctsOptions<A, S>
+): MctsResult<A, S> {
   const {
     simulations,
     cPuct,
     rootDirichletAlpha,
     rootDirichletEpsilon = 0.25,
     fpuValue = "parent",
+    fpuReduction = 0,
     rng,
     rootActions,
+    reuseRoot,
   } = opts;
   const numPlayers = game.numPlayers;
 
-  const expand = (node: Node<S, A>, actions: A[]): number[] => {
+  const expand = (node: MctsNode<S, A>, actions: A[]): number[] => {
     node.expanded = true;
     if (actions.length === 0) {
       node.dead = true;
@@ -123,24 +136,45 @@ export function runMcts<S, A>(
       return node.value;
     }
     const keys = actions.map((a) => game.actionKey(node.state, a));
-    const { priors, values } = evaluator.evaluate(node.state, actions, keys);
+    const { priors, values, unkeyedPriors } = evaluator.evaluate(
+      node.state,
+      actions,
+      keys
+    );
     node.actions = actions;
     node.keys = keys;
-    node.priors = normalizePriors(priors, keys);
+    node.rawPriors = normalizePriors(priors, keys, !!unkeyedPriors);
+    node.priors = node.rawPriors.slice();
     node.children = new Array(actions.length).fill(null);
     node.invalid = new Array(actions.length).fill(false);
     node.value = values;
     return values;
   };
 
+  let rootRef: MctsNode<S, A> | null = null;
+
   // Index of the child maximizing Q + U, or -1 when every child is invalid.
   // Exact ties (eg. unvisited children with equal priors) are broken
   // uniformly at random: in enumeration order, the first legal moves would
   // systematically get explored, and chosen, first.
-  const select = (node: Node<S, A>): number => {
+  const select = (node: MctsNode<S, A>): number => {
     const p = node.player;
     const sqrtN = Math.sqrt(node.N);
-    const fpu = fpuValue === "zero" ? 0 : node.value[p];
+    let fpu = fpuValue === "zero" ? 0 : node.value[p];
+    const isNoisyRoot =
+      node === rootRef && !!rootDirichletAlpha && rootDirichletAlpha > 0;
+    if (fpuReduction > 0 && fpuValue !== "zero" && !isNoisyRoot && node.N > 1) {
+      let visitedPrior = 0;
+      for (let i = 0; i < node.actions.length; i++) {
+        const c = node.children[i];
+        if (c && c.N > 0) {
+          visitedPrior += node.priors[i];
+        }
+      }
+      if (visitedPrior > 0) {
+        fpu = Math.max(-1, fpu - fpuReduction * Math.sqrt(visitedPrior));
+      }
+    }
     let best = -1;
     let bestScore = -Infinity;
     let ties = 0;
@@ -163,7 +197,7 @@ export function runMcts<S, A>(
     return best;
   };
 
-  const backup = (path: Node<S, A>[], v: number[]) => {
+  const backup = (path: MctsNode<S, A>[], v: number[]) => {
     for (const node of path) {
       node.N += 1;
       for (let i = 0; i < numPlayers; i++) {
@@ -172,16 +206,21 @@ export function runMcts<S, A>(
     }
   };
 
-  const root = new Node(game, rootState);
+  const root = reuseRoot ?? new MctsNode(game, rootState);
+  rootRef = root;
   evaluator.beginSearch?.(rootState);
   if (!root.terminal) {
-    backup(
-      [root],
-      expand(
-        root,
-        rootActions ? rootActions.slice() : game.legalActions(rootState)
-      )
-    );
+    if (!root.expanded) {
+      backup(
+        [root],
+        expand(
+          root,
+          rootActions ? rootActions.slice() : game.legalActions(rootState)
+        )
+      );
+    } else {
+      root.priors = root.rawPriors.slice();
+    }
     if (
       rootDirichletAlpha &&
       rootDirichletAlpha > 0 &&
@@ -192,12 +231,12 @@ export function runMcts<S, A>(
         rootDirichletAlpha,
         rng
       );
-      root.priors = root.priors.map(
+      root.priors = root.rawPriors.map(
         (p, i) =>
           (1 - rootDirichletEpsilon) * p + rootDirichletEpsilon * noise[i]
       );
     }
-  } else {
+  } else if (root.N === 0) {
     backup([root], root.value);
   }
 
@@ -213,7 +252,7 @@ export function runMcts<S, A>(
       let child = node.children[idx];
       if (!child) {
         try {
-          child = new Node(game, game.apply(node.state, node.actions[idx]));
+          child = new MctsNode(game, game.apply(node.state, node.actions[idx]));
         } catch (e) {
           node.invalid[idx] = true;
           continue;
@@ -254,16 +293,33 @@ export function runMcts<S, A>(
     rootValue: root.W.map((w) => w / Math.max(1, root.N)),
     rootVisits,
     player: root.player,
+    rootNode: root,
   };
 }
 
-// Null-keyed actions get 1/n each; keyed actions share the remaining (n-m)/n in
-// proportion to the evaluator's priors (uniformly if those are all zero).
+// Null-keyed actions get 1/n each by default; keyed actions share the remaining
+// (n-m)/n in proportion to the evaluator's priors (uniformly if all zero).
+// When `unkeyedPriors` is true, `priors` is normalized directly across all actions.
 export function normalizePriors(
   priors: number[],
-  keys: (string | null)[]
+  keys: (string | null)[],
+  unkeyedPriors = false
 ): number[] {
   const n = keys.length;
+  if (n === 0) {
+    return [];
+  }
+  if (unkeyedPriors) {
+    let total = 0;
+    for (let i = 0; i < n; i++) {
+      const p = priors[i];
+      total += p > 0 ? p : 0;
+    }
+    if (!(total > 0)) {
+      return keys.map(() => 1 / n);
+    }
+    return priors.map((p) => (p > 0 ? p / total : 0));
+  }
   let keyedSum = 0;
   let numKeyed = 0;
   keys.forEach((key, i) => {

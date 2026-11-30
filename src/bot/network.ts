@@ -7,7 +7,13 @@
 import { GameState } from "../model/gameState";
 import { GameInput } from "../model/types";
 import { Evaluation, Evaluator } from "./mcts";
-import { ACTION_KEYS, ACTION_KEY_INDEX } from "./actionKey";
+import {
+  ACTION_KEYS,
+  ACTION_KEY_INDEX,
+  MARGINAL_KEYS,
+  MarginalMove,
+  marginalMove,
+} from "./actionKey";
 import { encodeStateRaw, featureScales, stateDim } from "./encodeState";
 
 export const MODEL_FORMAT = "everdell-az-mlp";
@@ -26,13 +32,14 @@ export type ModelManifest = {
   version: 1;
   numPlayers: number;
   stateDim: number;
-  // Action vocabulary (policy outputs) and feature scaling table the model
-  // was trained with: loading fails unless they match the code's.
+  // Action vocabulary (policy outputs), optional marginal vocabulary, and
+  // feature scaling table the model was trained with.
   keys: string[];
+  marginalKeys?: string[];
   scales: number[];
   // Trunk layers in order, then the heads.
   layers: LayerSpec[];
-  heads: { policy: string; value: string; margin?: string };
+  heads: { policy: string; marginal?: string; value: string; margin?: string };
   // Parameters file, relative to the manifest.
   weightsFile: string;
   numParams: number;
@@ -42,6 +49,7 @@ export type ModelManifest = {
 
 export type ForwardOutput = {
   logits: Float32Array;
+  marginalLogits: Float32Array;
   // tanh, the value for the player to move.
   value: number;
   // Predicted final VP margin / 20 (0 without a margin head).
@@ -59,6 +67,7 @@ export class AzModel {
   private readonly params: Float32Array;
   private readonly trunk: LayerSpec[];
   private readonly policy: LayerSpec;
+  private readonly marginal: LayerSpec | null;
   private readonly value: LayerSpec;
   private readonly margin: LayerSpec | null;
   // First trunk layer transposed to (in, out): sparse inputs touch one row each.
@@ -76,6 +85,14 @@ export class AzModel {
       throw new Error(
         `The model's action vocabulary (${manifest.keys.length} keys) differs ` +
           `from the current one (${ACTION_KEYS.length} keys)`
+      );
+    }
+    if (
+      manifest.heads.marginal !== undefined &&
+      !arraysEqual(manifest.marginalKeys || [], MARGINAL_KEYS)
+    ) {
+      throw new Error(
+        `The model's marginal vocabulary differs from the current one (${MARGINAL_KEYS.length} keys)`
       );
     }
     const dim = stateDim(manifest.numPlayers);
@@ -104,9 +121,12 @@ export class AzModel {
       }
       return layer;
     };
-    const headNames = Object.values(manifest.heads);
+    const headNames = Object.values(manifest.heads).filter(
+      (x): x is string => x !== undefined
+    );
     this.trunk = manifest.layers.filter((l) => !headNames.includes(l.name));
     this.policy = head(manifest.heads.policy, ACTION_KEYS.length)!;
+    this.marginal = head(manifest.heads.marginal, MARGINAL_KEYS.length);
     this.value = head(manifest.heads.value, 1)!;
     this.margin = head(manifest.heads.margin, 1);
     let width = dim;
@@ -118,7 +138,7 @@ export class AzModel {
       }
       width = layer.out;
     });
-    [this.policy, this.value, this.margin].forEach((layer) => {
+    [this.policy, this.marginal, this.value, this.margin].forEach((layer) => {
       if (layer && layer.in !== width) {
         throw new Error(
           `Head ${layer.name} expects ${layer.in} inputs, gets ${width}`
@@ -153,6 +173,10 @@ export class AzModel {
     this.hidden = this.trunk.map((l) => new Float32Array(l.out));
   }
 
+  get hasMarginalHead(): boolean {
+    return this.marginal !== null;
+  }
+
   // Dense forward pass of a scaled input, every logit (for tests and tools).
   forward(x: Float32Array): ForwardOutput {
     let h = x;
@@ -163,14 +187,24 @@ export class AzModel {
     });
     const logits = new Float32Array(this.policy.out);
     this.linear(this.policy, h, logits);
-    return this.heads(h, logits);
+    const marginalLogits = this.marginal
+      ? new Float32Array(this.marginal.out)
+      : new Float32Array(0);
+    if (this.marginal) {
+      this.linear(this.marginal, h, marginalLogits);
+    }
+    return this.heads(h, logits, marginalLogits);
   }
 
   /**
    * Forward pass of raw (unscaled) features, computing the logits of the
-   * given vocabulary indices only (the legal keys).
+   * given vocabulary indices (and optional marginal indices) only.
    */
-  evaluateRaw(raw: Uint8Array, keyIndices: readonly number[]): ForwardOutput {
+  evaluateRaw(
+    raw: Uint8Array,
+    keyIndices: readonly number[],
+    marginalIndices: readonly number[] = []
+  ): ForwardOutput {
     const first = this.trunk[0];
     const p = this.params;
     let h = this.hidden[0];
@@ -201,17 +235,41 @@ export class AzModel {
       }
       logits[idx] = s;
     });
-    return this.heads(h, logits);
+    const marginal = this.marginal;
+    const marginalLogits =
+      marginal && marginalIndices.length > 0
+        ? new Float32Array(marginalIndices.length)
+        : new Float32Array(0);
+    if (marginal && marginalIndices.length > 0) {
+      marginalIndices.forEach((m, idx) => {
+        let s = p[marginal.offsetB + m];
+        const row = marginal.offsetW + m * marginal.in;
+        for (let i = 0; i < marginal.in; i++) {
+          s += p[row + i] * h[i];
+        }
+        marginalLogits[idx] = s;
+      });
+    }
+    return this.heads(h, logits, marginalLogits);
   }
 
-  private heads(h: Float32Array, logits: Float32Array): ForwardOutput {
+  private heads(
+    h: Float32Array,
+    logits: Float32Array,
+    marginalLogits: Float32Array
+  ): ForwardOutput {
     const value = new Float32Array(1);
     this.linear(this.value, h, value);
     const margin = new Float32Array(1);
     if (this.margin) {
       this.linear(this.margin, h, margin);
     }
-    return { logits, value: Math.tanh(value[0]), margin: margin[0] };
+    return {
+      logits,
+      marginalLogits,
+      value: Math.tanh(value[0]),
+      margin: margin[0],
+    };
   }
 
   private linear(layer: LayerSpec, x: Float32Array, out: Float32Array): void {
@@ -293,11 +351,13 @@ export class NetworkEvaluator implements Evaluator<GameState, GameInput> {
     const slotOfKey = new Map<string, number>();
     const keyIndices: number[] = [];
     const counts: number[] = [];
+    let numKeyed = 0;
     keys.forEach((key) => {
       const k = key === null ? undefined : ACTION_KEY_INDEX.get(key);
       if (k === undefined) {
         return;
       }
+      numKeyed++;
       const slot = slotOfKey.get(key!);
       if (slot === undefined) {
         slotOfKey.set(key!, keyIndices.length);
@@ -307,18 +367,77 @@ export class NetworkEvaluator implements Evaluator<GameState, GameInput> {
         counts[slot]++;
       }
     });
-    const { logits, value } = this.model.evaluateRaw(
+
+    const useMarginal = this.model.hasMarginalHead && numKeyed < legal.length;
+    const decomps: (MarginalMove | null)[] = useMarginal
+      ? legal.map((m, i) => (keys[i] === null ? marginalMove(s, m) : null))
+      : [];
+    const slotOfMarginal = new Map<number, number>();
+    const marginalIndices: number[] = [];
+    if (useMarginal) {
+      const addM = (mIdx: number) => {
+        if (!slotOfMarginal.has(mIdx)) {
+          slotOfMarginal.set(mIdx, marginalIndices.length);
+          marginalIndices.push(mIdx);
+        }
+      };
+      decomps.forEach((d) => {
+        if (d) {
+          addM(d.sizeKey);
+          d.elemWeights.forEach(([eIdx]) => addM(eIdx));
+        }
+      });
+    }
+
+    const { logits, marginalLogits, value } = this.model.evaluateRaw(
       encodeStateRaw(s, seat),
-      keyIndices
+      keyIndices,
+      marginalIndices
     );
-    const probs = softmax(logits);
-    const priors = keys.map((key) => {
-      const slot = key === null ? undefined : slotOfKey.get(key);
-      return slot === undefined ? 0 : probs[slot] / counts[slot];
-    });
+    const probs = keyIndices.length > 0 ? softmax(logits) : [];
     const values = s.players.map((_, i) =>
       i === seat ? value : -value / (n - 1)
     );
-    return { priors, values };
+
+    if (!useMarginal || marginalIndices.length === 0) {
+      const priors = keys.map((key) => {
+        const slot = key === null ? undefined : slotOfKey.get(key);
+        return slot === undefined ? 0 : probs[slot] / counts[slot];
+      });
+      return { priors, values };
+    }
+
+    const unkeyedIndices: number[] = [];
+    const unkeyedScores: number[] = [];
+    decomps.forEach((d, i) => {
+      if (keys[i] === null) {
+        unkeyedIndices.push(i);
+        if (!d) {
+          unkeyedScores.push(0);
+        } else {
+          let sc = marginalLogits[slotOfMarginal.get(d.sizeKey)!];
+          for (const [eIdx, w] of d.elemWeights) {
+            sc += w * marginalLogits[slotOfMarginal.get(eIdx)!];
+          }
+          unkeyedScores.push(sc);
+        }
+      }
+    });
+    const mProbs = softmax(unkeyedScores);
+    const keyedShare = legal.length > 0 ? numKeyed / legal.length : 0;
+    const unkeyedShare = 1 - keyedShare;
+    const priors = new Array(legal.length).fill(0);
+    keys.forEach((key, i) => {
+      if (key !== null) {
+        const slot = slotOfKey.get(key);
+        if (slot !== undefined) {
+          priors[i] = (probs[slot] / counts[slot]) * keyedShare;
+        }
+      }
+    });
+    unkeyedIndices.forEach((moveIdx, j) => {
+      priors[moveIdx] = mProbs[j] * unkeyedShare;
+    });
+    return { priors, values, unkeyedPriors: true };
   }
 }

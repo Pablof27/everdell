@@ -41,8 +41,8 @@ describe("encodeState", () => {
   });
 
   it("has the documented size and one name and scale per feature", () => {
-    expect(STATE_DIM).to.be(852);
-    expect(stateDim(3)).to.be(852 + 150);
+    expect(STATE_DIM).to.be(1309);
+    expect(stateDim(3)).to.be(1309 + 318);
     expect(NAMES.length).to.be(STATE_DIM);
     expect(new Set(NAMES).size).to.be(STATE_DIM);
     expect(featureScales(2).length).to.be(STATE_DIM);
@@ -151,5 +151,62 @@ describe("encodeState", () => {
     expect(
       encodeStateRaw(next, 1)[NAMES.indexOf("board.otherWorkers.ONE_BERRY")]
     ).to.be(1);
+  });
+
+  it("encodes unoccupied constructions, open destinations, card storage, present locations and revealed options", () => {
+    const gameState = testInitialGameState({
+      cardsInHand: [CardName.HUSBAND, CardName.POSTAL_PIGEON],
+      meadowCards: [],
+      forestLocations: [LocationName.FOREST_TWO_WILD],
+    });
+    const player = gameState.players[0];
+    player.addToCity(gameState, CardName.FARM);
+    player.addToCity(gameState, CardName.INN);
+    player.addToCity(gameState, CardName.CHAPEL);
+    player.updatePlayedCard(
+      gameState,
+      player.getFirstPlayedCard(CardName.CHAPEL),
+      { resources: { [ResourceType.VP]: 2 } }
+    );
+    const at = (arr: Uint8Array, name: string) => arr[NAMES.indexOf(name)];
+    const x0 = encodeStateRaw(gameState, 0);
+    expect(at(x0, "me.unoccupiedConstructions.Farm")).to.be(1);
+    expect(at(x0, "me.openDestinations.Inn")).to.be(1);
+    expect(at(x0, "me.storedVP")).to.be(2);
+    expect(at(x0, "me.productionsLeft")).to.be(2);
+    expect(at(x0, "board.presentLocations.TWO_WILD")).to.be(1);
+    expect(at(x0, "board.presentLocations.THREE_BERRY")).to.be(0);
+
+    // Occupying Farm with Husband clears unoccupiedConstructions.Farm.
+    const afterHusband = gameState.next({
+      inputType: GameInputType.PLAY_CARD,
+      clientOptions: {
+        card: CardName.HUSBAND,
+        source: "HAND",
+        paymentOptions: { useAssociatedCard: true, resources: {} },
+      },
+    });
+    const x1 = encodeStateRaw(afterHusband, 0);
+    expect(at(x1, "me.city.Farm")).to.be(1);
+    expect(at(x1, "me.unoccupiedConstructions.Farm")).to.be(0);
+
+    // Opponent passes worker -> active player plays Postal Pigeon -> reveals 2 cards in decision.cardOptions.
+    const oppTurn = afterHusband.next({
+      inputType: GameInputType.PLACE_WORKER,
+      clientOptions: { location: LocationName.BASIC_ONE_BERRY },
+    });
+    oppTurn.players[0].gainResources(oppTurn, { [ResourceType.BERRY]: 2 });
+    const pigeonState = oppTurn.next({
+      inputType: GameInputType.PLAY_CARD,
+      clientOptions: {
+        card: CardName.POSTAL_PIGEON,
+        source: "HAND",
+        paymentOptions: { resources: { [ResourceType.BERRY]: 2 } },
+      },
+    });
+    expect(pigeonState.pendingGameInputs.length).to.be(1);
+    const xp = encodeStateRaw(pigeonState, 0);
+    const optSlice = slice(xp, blockRange("decision.cardOptions"));
+    expect(optSlice.reduce((a, b) => a + b, 0)).to.be(2);
   });
 });

@@ -10,6 +10,7 @@ import {
   GameInput,
   GameInputType,
   LocationName,
+  ResourceType,
   RiverDestinationName,
   RiverDestinationSpotName,
   VisitorName,
@@ -186,4 +187,140 @@ export function vocabularyKey(
 ): string | null {
   const key = actionKey(gameState, move);
   return key !== null && ACTION_KEY_INDEX.has(key) ? key : null;
+}
+
+// ---------------------------------------------------------------------------
+// Marginal vocabulary for set-valued decisions (SELECT_CARDS*, DISCARD_CARDS,
+// SELECT_RESOURCES), giving informed priors and policy targets to the ~23% of
+// decisions whose atomic actionKey() is null.
+// ---------------------------------------------------------------------------
+
+export const NUM_MARGINAL_SIZES = 9; // SIZE:0 .. SIZE:8
+
+const MARGINAL_RESOURCES = [
+  ResourceType.TWIG,
+  ResourceType.RESIN,
+  ResourceType.PEBBLE,
+  ResourceType.BERRY,
+] as const;
+
+export const MARGINAL_KEYS: readonly string[] = [
+  ...range(NUM_MARGINAL_SIZES).map((i) => `SIZE:${i}`),
+  ...CARDS.map((c) => `PICK:${c}`),
+  ...CARDS.map((c) => `GIVE:${c}`),
+  ...CARDS.map((c) => `DROP:${c}`),
+  "PICK:FROM_DECK",
+  ...MARGINAL_RESOURCES.map((r) => `GAIN:${r}`),
+  ...MARGINAL_RESOURCES.map((r) => `SPEND:${r}`),
+];
+
+export const NUM_MARGINAL_KEYS = MARGINAL_KEYS.length;
+
+export const MARGINAL_KEY_INDEX: ReadonlyMap<string, number> = new Map(
+  MARGINAL_KEYS.map((key, idx) => [key, idx])
+);
+
+export type MarginalMove = {
+  // Index in 0..NUM_MARGINAL_SIZES-1 ("SIZE:0" .. "SIZE:8").
+  sizeKey: number;
+  // [index in NUM_MARGINAL_SIZES..NUM_MARGINAL_KEYS-1, weight], summing to 1 when non-empty.
+  elemWeights: [number, number][];
+};
+
+function packElemWeights(rawKeys: string[]): [number, number][] {
+  if (rawKeys.length === 0) {
+    return [];
+  }
+  const counts = new Map<number, number>();
+  let valid = 0;
+  for (const key of rawKeys) {
+    const idx = MARGINAL_KEY_INDEX.get(key);
+    if (idx !== undefined) {
+      counts.set(idx, (counts.get(idx) || 0) + 1);
+      valid++;
+    }
+  }
+  if (valid === 0) {
+    return [];
+  }
+  const out: [number, number][] = [];
+  counts.forEach((cnt, idx) => {
+    out.push([idx, cnt / valid]);
+  });
+  return out;
+}
+
+/**
+ * Factorized representation of a set-valued move whose `actionKey` is null,
+ * or null if the move uses the primary action vocabulary.
+ */
+export function marginalMove(
+  _gameState: GameState,
+  move: GameInput
+): MarginalMove | null {
+  switch (move.inputType) {
+    case GameInputType.DISCARD_CARDS: {
+      const cards = move.clientOptions.cardsToDiscard;
+      const sizeKey = Math.min(NUM_MARGINAL_SIZES - 1, cards.length);
+      return {
+        sizeKey,
+        elemWeights: packElemWeights(cards.map((c) => `DROP:${c}`)),
+      };
+    }
+    case GameInputType.SELECT_CARDS: {
+      const cards = move.clientOptions.selectedCards;
+      const giving =
+        move.cardContext === CardName.POST_OFFICE ||
+        move.eventContext === EventName.SPECIAL_MASQUERADE_INVITATIONS ||
+        !!move.riverDestinationContext;
+      const prefix = giving ? "GIVE" : "PICK";
+      const sizeKey = Math.min(NUM_MARGINAL_SIZES - 1, cards.length);
+      return {
+        sizeKey,
+        elemWeights: packElemWeights(cards.map((c) => `${prefix}:${c}`)),
+      };
+    }
+    case GameInputType.SELECT_CARDS_WITH_SOURCE: {
+      const items = move.clientOptions.selectedCards;
+      const sizeKey = Math.min(NUM_MARGINAL_SIZES - 1, items.length);
+      return {
+        sizeKey,
+        elemWeights: packElemWeights(
+          items.map((it) =>
+            it === "FROM_DECK" ? "PICK:FROM_DECK" : `PICK:${it.card}`
+          )
+        ),
+      };
+    }
+    case GameInputType.SELECT_PLAYED_CARDS: {
+      const items = move.clientOptions.selectedCards;
+      const sizeKey = Math.min(NUM_MARGINAL_SIZES - 1, items.length);
+      return {
+        sizeKey,
+        elemWeights: packElemWeights(items.map((it) => `PICK:${it.cardName}`)),
+      };
+    }
+    case GameInputType.SELECT_RESOURCES: {
+      const res = move.clientOptions.resources;
+      const prefix = move.toSpend ? "SPEND" : "GAIN";
+      let total = 0;
+      const expanded: string[] = [];
+      for (const r of MARGINAL_RESOURCES) {
+        const cnt = res[r] || 0;
+        if (cnt > 0) {
+          total += cnt;
+          for (let i = 0; i < cnt; i++) {
+            expanded.push(`${prefix}:${r}`);
+          }
+        }
+      }
+      const sizeKey = Math.min(NUM_MARGINAL_SIZES - 1, total);
+      return {
+        sizeKey,
+        elemWeights: packElemWeights(expanded),
+      };
+    }
+    default:
+      return null;
+  }
 }

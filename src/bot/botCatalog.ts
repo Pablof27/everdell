@@ -6,7 +6,8 @@ import { BOT_DIFFICULTIES } from "./difficulties";
 import { Weights, weightsFromJSON } from "./evaluations";
 import type { CreateBotOptions } from "./bot";
 import { isModelManifest, loadModel } from "./modelFiles";
-import { ACTION_KEYS } from "./actionKey";
+import { ACTION_KEYS, MARGINAL_KEYS } from "./actionKey";
+import { featureScales, stateDim } from "./encodeState";
 
 const WEIGHTS_DIR = path.join(process.cwd(), "weights");
 
@@ -177,10 +178,24 @@ export function listModelFiles(): string[] {
 function isUsableModel(manifestFile: string): boolean {
   try {
     const json = JSON.parse(fs.readFileSync(manifestFile, "utf8"));
+    if (!isModelManifest(json)) {
+      return false;
+    }
+    const scales = featureScales(json.numPlayers);
+    const marginalOk =
+      !json.marginalKeys ||
+      (json.marginalKeys.length === MARGINAL_KEYS.length &&
+        json.marginalKeys.every(
+          (k: string, i: number) => k === MARGINAL_KEYS[i]
+        ));
     return (
-      isModelManifest(json) &&
+      json.stateDim === stateDim(json.numPlayers) &&
+      Array.isArray(json.scales) &&
+      json.scales.length === scales.length &&
+      json.scales.every((s: number, i: number) => s === scales[i]) &&
       json.keys.length === ACTION_KEYS.length &&
-      json.keys.every((k, i) => k === ACTION_KEYS[i])
+      json.keys.every((k: string, i: number) => k === ACTION_KEYS[i]) &&
+      marginalOk
     );
   } catch (e) {
     return false;

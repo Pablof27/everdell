@@ -8,7 +8,15 @@ import { Player } from "../model/player";
 import { GameInput, GameOptions } from "../model/types";
 import { Rng, createSeededRng, withRng } from "../model/random";
 import { getLegalMoves } from "./legalMoves";
-import { ACTION_KEYS, ACTION_KEY_INDEX, vocabularyKey } from "./actionKey";
+import {
+  ACTION_KEYS,
+  ACTION_KEY_INDEX,
+  MARGINAL_KEYS,
+  MarginalMove,
+  NUM_MARGINAL_SIZES,
+  marginalMove,
+  vocabularyKey,
+} from "./actionKey";
 import {
   encodeStateRaw,
   featureNames,
@@ -27,6 +35,13 @@ export type PositionRecord = {
   // Key index -> probability, summing to 1; null when there is no policy
   // target (set-valued decisions, single legal move, reduced searches).
   policy: Map<number, number> | null;
+  // Marginal vocabulary indices appearing among legal set-valued moves.
+  legalMarginalKeys: number[];
+  // Bitmask: 1 = size target active, 2 = element target active.
+  hasMarginal: number;
+  // Marginal key index -> probability (sizes 0..8 sum to 1 if bit 1 set;
+  // elements >= 9 sum to 1 if bit 2 set); null when hasMarginal === 0.
+  marginalPolicy: Map<number, number> | null;
   // The search's value of the position for `seat` (NaN without a search).
   rootValue: number;
 };
@@ -168,6 +183,52 @@ function policyByKey(
   return byKey;
 }
 
+function marginalPolicyByKey(
+  decomps: (MarginalMove | null)[],
+  legalMarginalKeys: number[],
+  probs: number[] | null
+): { hasMarginal: number; marginalPolicy: Map<number, number> | null } {
+  if (!probs) {
+    return { hasMarginal: 0, marginalPolicy: null };
+  }
+  const numLegalSizes = legalMarginalKeys.filter((k) => k < NUM_MARGINAL_SIZES)
+    .length;
+  const numLegalElems = legalMarginalKeys.length - numLegalSizes;
+  const sizeSums = new Map<number, number>();
+  const elemSums = new Map<number, number>();
+  let sizeTotal = 0;
+  let elemTotal = 0;
+
+  decomps.forEach((d, i) => {
+    const p = probs[i] || 0;
+    if (!d || !(p > 0)) {
+      return;
+    }
+    sizeSums.set(d.sizeKey, (sizeSums.get(d.sizeKey) || 0) + p);
+    sizeTotal += p;
+    for (const [eIdx, w] of d.elemWeights) {
+      const contrib = p * w;
+      elemSums.set(eIdx, (elemSums.get(eIdx) || 0) + contrib);
+      elemTotal += contrib;
+    }
+  });
+
+  let hasMarginal = 0;
+  const out = new Map<number, number>();
+  if (numLegalSizes > 1 && sizeTotal > 0) {
+    hasMarginal |= 1;
+    sizeSums.forEach((v, k) => out.set(k, v / sizeTotal));
+  }
+  if (numLegalElems > 1 && elemTotal > 0) {
+    hasMarginal |= 2;
+    elemSums.forEach((v, k) => out.set(k, v / elemTotal));
+  }
+  return {
+    hasMarginal,
+    marginalPolicy: hasMarginal ? out : null,
+  };
+}
+
 /**
  * Plays one game where `player` chooses every move. All engine randomness is
  * driven by `seed` (as in arena.ts), the player's by its own rng.
@@ -200,7 +261,7 @@ export function playSelfPlayGame({
     let gameState = GameState.initialGameState({
       players,
       gameOptions: { realtimePoints: false, ...gameOptions, allowUndo: false },
-    });
+    }).cloneForSearch();
     const positions: PositionRecord[] = [];
     let numMoves = 0;
     while (!gameState.isGameOver()) {
@@ -215,10 +276,28 @@ export function playSelfPlayGame({
         (p) => p.playerId === gameState.activePlayerId
       );
       const keys = legalMoves.map((m) => vocabularyKey(gameState, m));
+      const decomps = legalMoves.map((m, i) =>
+        keys[i] === null ? marginalMove(gameState, m) : null
+      );
+      const mSet = new Set<number>();
+      decomps.forEach((d) => {
+        if (d) {
+          mSet.add(d.sizeKey);
+          d.elemWeights.forEach(([eIdx]) => mSet.add(eIdx));
+        }
+      });
+      const legalMarginalKeys = Array.from(mSet).sort((a, b) => a - b);
       let decision: Decision =
         legalMoves.length === 1
           ? { moveIdx: 0, policy: null, rootValue: NaN }
           : player.decide(gameState, legalMoves, numMoves);
+      const primaryPolicy = decision.policy
+        ? policyByKey(keys, decision.policy)
+        : null;
+      const { hasMarginal, marginalPolicy } =
+        primaryPolicy === null
+          ? marginalPolicyByKey(decomps, legalMarginalKeys, decision.policy)
+          : { hasMarginal: 0, marginalPolicy: null };
       positions.push({
         raw: encodeStateRaw(gameState, seat),
         seat,
@@ -229,16 +308,19 @@ export function playSelfPlayGame({
               .map((k) => ACTION_KEY_INDEX.get(k)!)
           )
         ),
-        policy: decision.policy ? policyByKey(keys, decision.policy) : null,
+        policy: primaryPolicy,
+        legalMarginalKeys,
+        hasMarginal,
+        marginalPolicy,
         rootValue: decision.rootValue,
       });
       for (;;) {
         try {
-          gameState = gameState.next(
-            cloneDeep(legalMoves[decision.moveIdx]),
-            true,
-            true
-          );
+          const mv = legalMoves[decision.moveIdx];
+          if (mv.inputType === "UNDO") {
+            throw new Error("Unexpected UNDO");
+          }
+          gameState = gameState.nextForSearch(cloneDeep(mv));
           break;
         } catch (err) {
           // A rare stale option: drop it and let the player choose again.
@@ -274,6 +356,8 @@ export type EncodingInfo = {
   scales: number[];
   featureNames: string[];
   keys: string[];
+  marginalKeys: string[];
+  numMarginalSizes: number;
 };
 
 export function encodingInfo(numPlayers: number): EncodingInfo {
@@ -283,6 +367,8 @@ export function encodingInfo(numPlayers: number): EncodingInfo {
     scales: featureScales(numPlayers),
     featureNames: featureNames(numPlayers),
     keys: ACTION_KEYS.slice(),
+    marginalKeys: MARGINAL_KEYS.slice(),
+    numMarginalSizes: NUM_MARGINAL_SIZES,
   };
 }
 
@@ -293,6 +379,7 @@ export function encodingHash(info: EncodingInfo): string {
     info.stateDim,
     info.scales,
     info.keys,
+    info.marginalKeys,
   ]);
   let h = 0x811c9dc5;
   for (let i = 0; i < text.length; i++) {
@@ -332,6 +419,7 @@ export type SelfPlayFileHeader = {
   numPlayers: number;
   stateDim: number;
   numKeys: number;
+  numMarginalKeys: number;
   numPositions: number;
   sections: SectionInfo[];
   games: GameMeta[];
@@ -362,11 +450,22 @@ export function encodeSelfPlayFile(
   const encoding = encodingInfo(numPlayers);
   const dim = encoding.stateDim;
   const numKeys = encoding.keys.length;
+  const numMarginalKeys = encoding.marginalKeys.length;
   const maskBytes = Math.ceil(numKeys / 8);
+  const mMaskBytes = Math.ceil(numMarginalKeys / 8);
   const N = games.reduce((n, g) => n + g.positions.length, 0);
   const P = games.reduce(
     (n, g) =>
       n + g.positions.reduce((m, p) => m + (p.policy ? p.policy.size : 0), 0),
+    0
+  );
+  const MP = games.reduce(
+    (n, g) =>
+      n +
+      g.positions.reduce(
+        (m, p) => m + (p.marginalPolicy ? p.marginalPolicy.size : 0),
+        0
+      ),
     0
   );
   const counts: [string, Dtype, number][] = [
@@ -374,6 +473,8 @@ export function encodeSelfPlayFile(
     ["seat", "u1", N],
     ["hasPolicy", "u1", N],
     ["legalMask", "u1", N * maskBytes],
+    ["hasMarginal", "u1", N],
+    ["legalMarginalMask", "u1", N * mMaskBytes],
     ["z", "<f4", N],
     ["margin", "<f4", N],
     ["rootValue", "<f4", N],
@@ -382,6 +483,9 @@ export function encodeSelfPlayFile(
     ["policyOffsets", "<u4", N + 1],
     ["policyKeys", "<u2", P],
     ["policyProbs", "<f4", P],
+    ["marginalOffsets", "<u4", N + 1],
+    ["marginalKeys", "<u2", MP],
+    ["marginalProbs", "<f4", MP],
   ];
   let dataBytes = 0;
   const sections: SectionInfo[] = counts.map(([name, dtype, count]) => {
@@ -397,6 +501,7 @@ export function encodeSelfPlayFile(
     numPlayers,
     stateDim: dim,
     numKeys,
+    numMarginalKeys,
     numPositions: N,
     sections,
     games: games.map((g) => ({
@@ -425,6 +530,8 @@ export function encodeSelfPlayFile(
     seat: at("seat"),
     hasPolicy: at("hasPolicy"),
     legalMask: at("legalMask"),
+    hasMarginal: at("hasMarginal"),
+    legalMarginalMask: at("legalMarginalMask"),
     z: at("z"),
     margin: at("margin"),
     rootValue: at("rootValue"),
@@ -433,9 +540,13 @@ export function encodeSelfPlayFile(
     policyOffsets: at("policyOffsets"),
     policyKeys: at("policyKeys"),
     policyProbs: at("policyProbs"),
+    marginalOffsets: at("marginalOffsets"),
+    marginalKeys: at("marginalKeys"),
+    marginalProbs: at("marginalProbs"),
   };
   let i = 0;
   let p = 0;
+  let mp = 0;
   games.forEach((g, gameIdx) => {
     const outcome = terminalValues(g.points);
     g.positions.forEach((pos, move) => {
@@ -444,6 +555,11 @@ export function encodeSelfPlayFile(
       bytes[s.hasPolicy + i] = pos.policy ? 1 : 0;
       pos.legalKeys.forEach((k) => {
         bytes[s.legalMask + i * maskBytes + (k >> 3)] |= 1 << (k & 7);
+      });
+      bytes[s.hasMarginal + i] = pos.hasMarginal;
+      pos.legalMarginalKeys.forEach((mk) => {
+        bytes[s.legalMarginalMask + i * mMaskBytes + (mk >> 3)] |=
+          1 << (mk & 7);
       });
       const others = g.points.filter((_, seat) => seat !== pos.seat);
       view.setFloat32(s.z + 4 * i, outcome[pos.seat], true);
@@ -461,10 +577,17 @@ export function encodeSelfPlayFile(
         view.setFloat32(s.policyProbs + 4 * p, prob, true);
         p++;
       });
+      view.setUint32(s.marginalOffsets + 4 * i, mp, true);
+      pos.marginalPolicy?.forEach((prob, mk) => {
+        view.setUint16(s.marginalKeys + 2 * mp, mk, true);
+        view.setFloat32(s.marginalProbs + 4 * mp, prob, true);
+        mp++;
+      });
       i++;
     });
   });
   view.setUint32(s.policyOffsets + 4 * N, p, true);
+  view.setUint32(s.marginalOffsets + 4 * N, mp, true);
   return bytes;
 }
 
@@ -473,6 +596,9 @@ export type DecodedPosition = {
   seat: number;
   legalKeys: number[];
   policy: Map<number, number> | null;
+  legalMarginalKeys: number[];
+  hasMarginal: number;
+  marginalPolicy: Map<number, number> | null;
   z: number;
   margin: number;
   rootValue: number;
@@ -499,6 +625,9 @@ export function decodeSelfPlayFile(
   const at = (name: string) => sectionStart.get(name)!;
   const dim = header.stateDim;
   const maskBytes = Math.ceil(header.numKeys / 8);
+  const numMarginalKeys = header.numMarginalKeys || 0;
+  const mMaskBytes = Math.ceil(numMarginalKeys / 8);
+  const hasMarginalSec = sectionStart.has("hasMarginal");
   const positions: DecodedPosition[] = [];
   for (let i = 0; i < header.numPositions; i++) {
     const legalKeys: number[] = [];
@@ -519,11 +648,39 @@ export function decodeSelfPlayFile(
         );
       }
     }
+    const legalMarginalKeys: number[] = [];
+    let hasMarginal = 0;
+    let marginalPolicy: Map<number, number> | null = null;
+    if (hasMarginalSec && numMarginalKeys > 0) {
+      for (let mk = 0; mk < numMarginalKeys; mk++) {
+        if (
+          bytes[at("legalMarginalMask") + i * mMaskBytes + (mk >> 3)] &
+          (1 << (mk & 7))
+        ) {
+          legalMarginalKeys.push(mk);
+        }
+      }
+      hasMarginal = bytes[at("hasMarginal") + i];
+      if (hasMarginal) {
+        marginalPolicy = new Map();
+        const mFrom = view.getUint32(at("marginalOffsets") + 4 * i, true);
+        const mTo = view.getUint32(at("marginalOffsets") + 4 * (i + 1), true);
+        for (let mp = mFrom; mp < mTo; mp++) {
+          marginalPolicy.set(
+            view.getUint16(at("marginalKeys") + 2 * mp, true),
+            view.getFloat32(at("marginalProbs") + 4 * mp, true)
+          );
+        }
+      }
+    }
     positions.push({
       raw: bytes.slice(at("states") + i * dim, at("states") + (i + 1) * dim),
       seat: bytes[at("seat") + i],
       legalKeys,
       policy,
+      legalMarginalKeys,
+      hasMarginal,
+      marginalPolicy,
       z: view.getFloat32(at("z") + 4 * i, true),
       margin: view.getFloat32(at("margin") + 4 * i, true),
       rootValue: view.getFloat32(at("rootValue") + 4 * i, true),

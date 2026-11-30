@@ -58,7 +58,7 @@ function selfPlayer(job: SelfPlayJob): SelfPlayer {
       ? loadWeights(job.spec.weightsFile)
       : handTunedWeights();
     return new GreedySelfPlayer(
-      new GreedyBot({ rng, weights }),
+      new GreedyBot({ rng, weights, numDeterminizations: 1 }),
       job.greedyTemperature ?? 0
     );
   }
@@ -105,7 +105,8 @@ export function playSelfPlayBatch(job: SelfPlayJob): SelfPlayResult {
     failedGames,
     positions: games.reduce((n, g) => n + g.positions.length, 0),
     policyPositions: games.reduce(
-      (n, g) => n + g.positions.filter((p) => p.policy).length,
+      (n, g) =>
+        n + g.positions.filter((p) => p.policy || p.marginalPolicy).length,
       0
     ),
     points: games.map((g) => g.points),

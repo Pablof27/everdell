@@ -8,7 +8,11 @@ import { MctsBot } from "./mctsBot";
 import { GreedyBot } from "./greedyBot";
 import { handTunedWeights } from "./evaluations";
 import { STATE_DIM } from "./encodeState";
-import { NUM_ACTION_KEYS } from "./actionKey";
+import {
+  NUM_ACTION_KEYS,
+  NUM_MARGINAL_KEYS,
+  NUM_MARGINAL_SIZES,
+} from "./actionKey";
 import {
   GameRecord,
   GreedySelfPlayer,
@@ -54,6 +58,7 @@ describe("self-play", () => {
     const { header, positions } = decodeSelfPlayFile(bytes);
     expect(header.encodingHash).to.be(encodingHash(encodingInfo(2)));
     expect(header.numKeys).to.be(NUM_ACTION_KEYS);
+    expect(header.numMarginalKeys).to.be(NUM_MARGINAL_KEYS);
     expect(header.info.generation).to.be(7);
     expect(header.games.map((g) => g.points)).to.eql(
       games.map((g) => g.points)
@@ -61,6 +66,7 @@ describe("self-play", () => {
     const records = games.flatMap((g) => g.positions);
     expect(positions.length).to.be(records.length);
     let numPolicies = 0;
+    let numMarginals = 0;
     positions.forEach((p, i) => {
       const g = games[p.game];
       expect(Array.from(p.raw)).to.eql(Array.from(records[i].raw));
@@ -68,6 +74,8 @@ describe("self-play", () => {
       expect(p.legalKeys).to.eql(
         records[i].legalKeys.slice().sort((a, b) => a - b)
       );
+      expect(p.legalMarginalKeys).to.eql(records[i].legalMarginalKeys);
+      expect(p.hasMarginal).to.be(records[i].hasMarginal);
       // z matches the sign of the final margin, from the mover's seat.
       const mine = g.points[p.seat];
       const theirs = g.points[1 - p.seat];
@@ -82,10 +90,30 @@ describe("self-play", () => {
         });
         expect(Math.abs(total - 1) < 1e-5).to.be(true);
       }
+      if (p.marginalPolicy) {
+        numMarginals++;
+        let sTotal = 0;
+        let eTotal = 0;
+        p.marginalPolicy.forEach((prob, mk) => {
+          expect(p.legalMarginalKeys.includes(mk)).to.be(true);
+          if (mk < NUM_MARGINAL_SIZES) {
+            sTotal += prob;
+          } else {
+            eTotal += prob;
+          }
+        });
+        if (p.hasMarginal & 1) {
+          expect(Math.abs(sTotal - 1) < 1e-5).to.be(true);
+        }
+        if (p.hasMarginal & 2) {
+          expect(Math.abs(eTotal - 1) < 1e-5).to.be(true);
+        }
+      }
     });
     // Playout cap randomization: only some of the searched decisions.
     expect(numPolicies > 0.1 * positions.length).to.be(true);
     expect(numPolicies < 0.7 * positions.length).to.be(true);
+    expect(numMarginals > 0).to.be(true);
   });
 
   it("records one-hot greedy targets for the warm start", function () {

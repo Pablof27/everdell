@@ -51,7 +51,7 @@ type LoopState = {
 const DEFAULT_ANCHORS = [
   "RANDOM",
   "GREEDY:weights/run4/greedy-evolved.json",
-  "MCTS_V:weights/run4/greedy-evolved.json:sims=200",
+  "GREEDY:weights/run6/greedy-evolved.json",
 ];
 
 function genName(gen: number): string {
@@ -129,6 +129,8 @@ async function main(): Promise<void> {
     str("lr", "0.001"),
     "--batch",
     str("batch", "1024"),
+    "--q-weight",
+    str("qWeight", "0.25"),
   ];
 
   fs.mkdirSync(modelRoot, { recursive: true });
@@ -174,7 +176,7 @@ async function main(): Promise<void> {
       const warmDir = path.join(dataRoot, "warm");
       if (warmGames > 0) {
         const warmBot = parseBotSpec(
-          str("warmBot", "GREEDY:weights/run4/greedy-evolved.json")
+          str("warmBot", "GREEDY:weights/run6/greedy-evolved.json")
         );
         const existing = fs.existsSync(warmDir)
           ? fs.readdirSync(warmDir).filter((f) => f.endsWith(".bin")).length

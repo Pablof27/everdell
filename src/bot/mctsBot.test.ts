@@ -235,4 +235,39 @@ describe("MCTS on Everdell", () => {
     );
     expect(gameRng()).to.be(expected);
   });
+
+  it("reuses matching child subtrees across intra-turn sub-decisions", () => {
+    const gs = testInitialGameState({
+      meadowCards: [],
+      forestLocations: [LocationName.FOREST_TWO_WILD],
+    });
+    const bot = new MctsBot({
+      rng: createSeededRng(19),
+      evaluator: new LinearEvaluator(handTunedWeights(), {
+        mode: "rootPlayer",
+        greedyPriors: "pending",
+      }),
+      simulations: 60,
+      determinizations: 2,
+    });
+    const game = new EverdellSearchGame(gs, { rng: createSeededRng(1) });
+    const rootMoves = game.legalActions(gs);
+    const wildIdx = rootMoves.findIndex(
+      (m) =>
+        m.inputType === GameInputType.PLACE_WORKER &&
+        m.clientOptions.location === LocationName.FOREST_TWO_WILD
+    );
+    expect(wildIdx).to.not.be(-1);
+
+    const first = bot.search(gs, rootMoves);
+    expect(first.reusedTrees).to.be(0);
+
+    // Advance into the pending SELECT_RESOURCES step (no hidden cards drawn).
+    const nextGs = gs.next(cloneDeep(rootMoves[wildIdx]), true, true);
+    const subMoves = game.legalActions(nextGs);
+    const second = bot.search(nextGs, subMoves);
+    expect(second.reusedTrees).to.be(2);
+    // Total visits include inherited visits from the reused subtrees (> 60 * 2).
+    expect(second.visits.reduce((a, b) => a + b, 0) > 120).to.be(true);
+  });
 });
