@@ -17,14 +17,21 @@ import path from "path";
 import { CMAESOptimizer, CMAESState } from "./cmaesOptimizer";
 import {
   Weights,
+  clampWeights,
   fromFree,
+  fromTiedFree,
   handTunedWeights,
   toFree,
+  toTiedFree,
   weightsFromJSON,
   weightsToJSON,
 } from "./evaluations";
 import type { FitnessResult } from "./fitness";
-import type { WorkerJob, WorkerReply } from "./evolveWorker";
+import type {
+  StartingResourcesMode,
+  WorkerJob,
+  WorkerReply,
+} from "./evolveWorker";
 
 // Game seeds per generation live in [gen*1000, gen*1000+1000): first half tuning, second half curve.
 const MAX_PAIRS = 500;
@@ -121,14 +128,24 @@ async function evaluateParallel(
   weights: Weights,
   referenceWeights: Weights,
   seeds: number[],
-  chunkSize: number
+  chunkSize: number,
+  opponentPool?: Weights[],
+  startingResources?: StartingResourcesMode
 ): Promise<FitnessResult> {
   const chunks: number[][] = [];
   for (let i = 0; i < seeds.length; i += chunkSize) {
     chunks.push(seeds.slice(i, i + chunkSize));
   }
   const parts = await Promise.all(
-    chunks.map((chunk) => pool.run({ weights, referenceWeights, seeds: chunk }))
+    chunks.map((chunk) =>
+      pool.run({
+        weights,
+        referenceWeights,
+        opponentPool,
+        startingResources,
+        seeds: chunk,
+      })
+    )
   );
   const games = parts.reduce((s, p) => s + p.games, 0);
   return {
@@ -176,11 +193,33 @@ async function main(): Promise<void> {
   const pairs = Math.max(1, Math.floor(int("games", 64) / 2));
   const curvePairs = Math.max(1, Math.floor(int("curveGames", pairs * 2) / 2));
   const numWorkers = Math.max(1, int("workers", os.cpus().length - 1));
-  const tailThreshold = num("tailThreshold", 30);
+  const tailThreshold = num("tailThreshold", 35);
   const tailWeight = num("tailWeight", 1);
+  const l2Weight = num("l2", 0.005);
+  const constrain = !args.unconstrained;
+  const hallInterval = int("hallInterval", 15);
+  const startingResources: StartingResourcesMode =
+    args.startingResources === "off" || args.startingResources === "0"
+      ? "off"
+      : args.startingResources === "on" || args.startingResources === "1"
+      ? "on"
+      : "mixed";
   if (pairs > MAX_PAIRS || curvePairs > MAX_PAIRS) {
     throw new Error(`At most ${MAX_PAIRS * 2} games per candidate`);
   }
+
+  let tiedSeasons = !args.perSeason;
+  const encodeFree = (w: Weights): number[] =>
+    tiedSeasons ? toTiedFree(w) : toFree(w);
+  const projectWeights = (free: number[]): Weights => {
+    const w = tiedSeasons ? fromTiedFree(free) : fromFree(free);
+    return constrain ? clampWeights(w) : w;
+  };
+  const l2Penalty = (free: number[]): number =>
+    l2Weight <= 0
+      ? 0
+      : (l2Weight * free.reduce((s, x) => s + x * x, 0)) /
+        Math.max(1, free.length);
 
   let es: CMAESOptimizer;
   let referenceWeights: Weights;
@@ -190,26 +229,44 @@ async function main(): Promise<void> {
     es = CMAESOptimizer.fromState(checkpoint.es);
     referenceWeights = weightsFromJSON(checkpoint.reference);
     seed = checkpoint.seed;
-    const numFree = toFree(referenceWeights).length;
-    if (es.mean.length !== numFree) {
+    const numFull = toFree(referenceWeights).length;
+    const numTied = toTiedFree(referenceWeights).length;
+    if (es.mean.length === numTied) {
+      tiedSeasons = true;
+    } else if (es.mean.length === numFull) {
+      tiedSeasons = false;
+    } else {
       throw new Error(
-        `Checkpoint has ${es.mean.length} free weights but the current features need ${numFree}. ` +
-          `Start a new run with --reference=<weights file> instead of resuming.`
+        `Checkpoint has ${es.mean.length} free weights, expected ${numTied} (tied) or ${numFull} (perSeason).`
       );
     }
   } else {
+    const initWeights = args.init
+      ? weightsFromJSON(readJSON<WeightsJSON>(String(args.init)))
+      : args.reference
+      ? weightsFromJSON(readJSON<WeightsJSON>(String(args.reference)))
+      : handTunedWeights();
     referenceWeights = args.reference
       ? weightsFromJSON(readJSON<WeightsJSON>(String(args.reference)))
       : handTunedWeights();
     seed = int("seed", 1);
     es = new CMAESOptimizer({
-      mean: toFree(referenceWeights),
-      sigma: num("sigma", 0.15),
+      mean: encodeFree(constrain ? clampWeights(initWeights) : initWeights),
+      sigma: num("sigma", 0.05),
       minSigma: num("minSigma", 1e-3),
       lambda: args.lambda === undefined ? undefined : int("lambda", 0),
       seed,
     });
   }
+
+  const loadOpponent = (spec: string): Weights =>
+    spec === "HAND"
+      ? handTunedWeights()
+      : weightsFromJSON(readJSON<WeightsJSON>(spec));
+
+  const opponentPool: Weights[] = args.opponents
+    ? String(args.opponents).split(",").filter(Boolean).map(loadOpponent)
+    : [referenceWeights];
 
   const out = String(args.out || `weights/run-${seed}`);
   const checkpointDir = path.join(out, "checkpoints");
@@ -222,11 +279,15 @@ async function main(): Promise<void> {
     );
   }
 
-  const chunkPairs = Math.max(1, Math.ceil(Math.max(pairs, curvePairs) / numWorkers));
+  const chunkPairs = Math.max(
+    1,
+    Math.ceil(Math.max(pairs, curvePairs) / numWorkers)
+  );
   console.log(
     `CMA-ES on ${es.mean.length} weights, ${pairs * 2} games/candidate, ` +
-      `${numWorkers} workers, seed=${seed}, out=${out}, ` +
-      `fitness = margin - ${tailWeight} * shortfall below ${tailThreshold} VP`
+      `${numWorkers} workers, seed=${seed}, out=${out}, pool=${opponentPool.length}, ` +
+      `startRes=${startingResources}, constrain=${constrain}, ` +
+      `fitness = margin - ${tailWeight} * shortfall below ${tailThreshold} VP - L2(${l2Weight})`
   );
 
   const pool = new WorkerPool(numWorkers);
@@ -241,22 +302,44 @@ async function main(): Promise<void> {
       const candidates = es.ask();
       const results = await Promise.all(
         candidates.map((x) =>
-          evaluateParallel(pool, fromFree(x), referenceWeights, seeds, chunkPairs)
+          evaluateParallel(
+            pool,
+            projectWeights(x),
+            referenceWeights,
+            seeds,
+            chunkPairs,
+            opponentPool,
+            startingResources
+          )
         )
       );
       const fitness = results.map(
-        (r) => -(r.meanMargin - tailWeight * shortfall(r.points, tailThreshold))
+        (r, idx) =>
+          -(
+            r.meanMargin -
+            tailWeight * shortfall(r.points, tailThreshold) -
+            l2Penalty(candidates[idx])
+          )
       );
       es.tell(candidates, fitness);
 
-      const meanWeights = fromFree(es.mean);
+      const meanWeights = projectWeights(es.mean);
       const curve = await evaluateParallel(
         pool,
         meanWeights,
         referenceWeights,
         curveSeeds,
-        chunkPairs
+        chunkPairs,
+        undefined,
+        startingResources
       );
+      if (
+        hallInterval > 0 &&
+        gen % hallInterval === 0 &&
+        curve.winRate > 0.52
+      ) {
+        opponentPool.push(meanWeights);
+      }
 
       const sorted = fitness.slice().sort((a, b) => a - b);
       const seconds = (Date.now() - start) / 1000;
@@ -296,7 +379,7 @@ async function main(): Promise<void> {
   }
 
   const finalFile = path.join(out, "greedy-evolved.json");
-  writeJSON(finalFile, weightsToJSON(fromFree(es.mean)));
+  writeJSON(finalFile, weightsToJSON(projectWeights(es.mean)));
   console.log(`Saved ${finalFile}`);
 }
 

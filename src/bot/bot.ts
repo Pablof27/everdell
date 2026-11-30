@@ -59,7 +59,11 @@ export function createBot(botType: BotType, opts: CreateBotOptions = {}): Bot {
     case "RANDOM":
       return new RandomBot(opts);
     case "GREEDY":
-      return new GreedyBot({ name: opts.name, rng: opts.rng, weights: opts.weights ?? handTunedWeights() });
+      return new GreedyBot({
+        name: opts.name,
+        rng: opts.rng,
+        weights: opts.weights ?? handTunedWeights(),
+      });
     case "MCTS_V":
       return new MctsBot({
         name: name ?? "MCTS_V",
@@ -69,9 +73,9 @@ export function createBot(botType: BotType, opts: CreateBotOptions = {}): Bot {
         cPuct,
         evaluator: new LinearEvaluator(opts.weights ?? handTunedWeights(), {
           temperature: opts.valueTemperature,
-          mode: opts.valueMode,
-          resolvePending: opts.resolvePending,
-          greedyPriors: opts.greedyPriors,
+          mode: opts.valueMode ?? "rootPlayer",
+          resolvePending: opts.resolvePending ?? true,
+          greedyPriors: opts.greedyPriors ?? "pending",
           priorTemperature: opts.priorTemperature,
           rng,
         }),

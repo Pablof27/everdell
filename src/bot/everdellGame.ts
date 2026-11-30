@@ -10,9 +10,9 @@ import { vocabularyKey } from "./actionKey";
 import { Weights, evaluate } from "./evaluations";
 import { GreedyBot } from "./greedyBot";
 
-// For set-valued decisions the enumerator samples this many subsets: plenty for
-// a tree with uniform priors, and it bounds the branching factor.
-export const SEARCH_MAX_PER_INPUT = 16;
+// For set-valued decisions the enumerator samples this many subsets: 20 covers
+// every 3-resource split C(6,3)=20 without dropping options, while bounding the tree.
+export const SEARCH_MAX_PER_INPUT = 20;
 
 // V(me) - V(opponent) counts the points margin twice (own points and the
 // "best opponent's points" feature, 12 VP per unit), so 10/6 ≈ a 10 VP margin.
@@ -55,7 +55,10 @@ export class EverdellSearchGame implements SearchGame<GameState, GameInput> {
 
   apply(s: GameState, a: GameInput): GameState {
     // The engine annotates its input (playedCardContext): keep `a` pristine.
-    return s.next(cloneDeep(a), true, true);
+    if (a.inputType === "UNDO") {
+      throw new Error("Unexpected UNDO in search");
+    }
+    return s.nextForSearch(cloneDeep(a));
   }
 
   actionKey(s: GameState, a: GameInput): string | null {
@@ -200,11 +203,10 @@ export class LinearEvaluator implements Evaluator<GameState, GameInput> {
     const mover = s.activePlayerId;
     const scores = legal.map((move) => {
       try {
-        return evaluate(
-          s.next(cloneDeep(move), true, true),
-          mover,
-          this.weights
-        );
+        if (move.inputType === "UNDO") {
+          return null;
+        }
+        return evaluate(s.nextForSearch(cloneDeep(move)), mover, this.weights);
       } catch (e) {
         return null;
       }

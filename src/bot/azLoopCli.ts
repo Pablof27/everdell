@@ -142,6 +142,13 @@ async function main(): Promise<void> {
     simulations,
     determinizations: 1,
   });
+  const startingResources =
+    args.startingResources === undefined
+      ? true
+      : args.startingResources !== "0" && args.startingResources !== "false";
+  const gameOptions = startingResources
+    ? { chooseStartingResources: true }
+    : {};
   const match = async (
     specs: BotSpec[],
     games: number,
@@ -153,6 +160,7 @@ async function main(): Promise<void> {
       numGames: games,
       seed: matchSeed,
       pairedSeeds: true,
+      gameOptions,
     });
 
   try {
@@ -188,6 +196,7 @@ async function main(): Promise<void> {
             outDir: warmDir,
             search,
             greedyTemperature: num("warmTemp", 0),
+            gameOptions,
             info: { generation: 0, warm: formatBotSpec(warmBot) },
           });
           console.log(summarizeSelfPlay(results));
@@ -277,6 +286,7 @@ async function main(): Promise<void> {
         batchSize: 4,
         outDir: path.join(dataRoot, name),
         search,
+        gameOptions,
         info: { generation: gen, model: state.best },
         onBatch: (_, done) => {
           const s = (Date.now() - start) / 1000;

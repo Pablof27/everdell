@@ -419,6 +419,13 @@ export class VisitorStack {
     return next;
   }
 
+  clone(): VisitorStack {
+    return new VisitorStack({
+      revealed: [this.revealed[0], this.revealed[1]],
+      rest: this.rest.slice(),
+    });
+  }
+
   toJSON(includePrivate: boolean): VisitorStackJSON {
     return cloneDeep({
       revealed: this.revealed,

@@ -3609,7 +3609,10 @@ const CARD_REGISTRY: Record<CardName, Card> = {
         }
         let playedMessenger =
           gameInput.playedCardContext &&
-          owner.findPlayedCard(gameInput.playedCardContext);
+          owner.findPlayedCard(gameInput.playedCardContext, false);
+        if (!playedMessenger || playedMessenger.shareSpaceWith) {
+          playedMessenger = owner.getUnpairedMessengers()[0] || playedMessenger;
+        }
         if (!playedMessenger) {
           throw new Error("Could not find Messenger your city.");
         }

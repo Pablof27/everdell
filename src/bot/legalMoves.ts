@@ -9,6 +9,7 @@ import {
   CardCost,
   CardName,
   CardPaymentOptions,
+  CardType,
   CardWithSource,
   EventName,
   GameInput,
@@ -19,6 +20,7 @@ import {
   LocationName,
   ResourceType,
   RiverDestinationName,
+  Season,
 } from "../model/types";
 
 export type LegalMovesOptions = {
@@ -255,19 +257,17 @@ function getPlayCardMoves(
     return fitsAfterRemoving.get(removed)!;
   };
 
-  return payments
-    .filter(fitsInCity)
-    .map((paymentOptions) => ({
-      inputType: GameInputType.PLAY_CARD,
-      clientOptions: {
-        card: cardWithSource.card,
-        source: cardWithSource.source,
-        ...(cardWithSource.sourceIdx !== undefined
-          ? { sourceIdx: cardWithSource.sourceIdx }
-          : {}),
-        paymentOptions,
-      },
-    }));
+  return payments.filter(fitsInCity).map((paymentOptions) => ({
+    inputType: GameInputType.PLAY_CARD,
+    clientOptions: {
+      card: cardWithSource.card,
+      source: cardWithSource.source,
+      ...(cardWithSource.sourceIdx !== undefined
+        ? { sourceIdx: cardWithSource.sourceIdx }
+        : {}),
+      paymentOptions,
+    },
+  }));
 }
 
 // Every distinct payment the player can afford that
@@ -443,13 +443,33 @@ function getPendingInputMoves(
         pending.locationContext ===
           LocationName.FOREST_DRAW_TWO_MEADOW_PLAY_ONE_FOR_ONE_LESS &&
         pending.prevInputType === GameInputType.PLACE_WORKER;
-      let subsets = pickSubsets(
+      const givingOrDiscarding =
+        allOrNothing ||
+        pending.cardContext === CardName.POST_OFFICE ||
+        pending.eventContext === EventName.SPECIAL_MASQUERADE_INVITATIONS;
+      const orderedOptions = rankCards(
+        gameState,
+        player,
         pending.cardOptions,
-        minToSelect,
-        pending.maxToSelect,
-        drawTwoFromMeadow ? Infinity : maxPerInput,
-        rng
+        givingOrDiscarding ? "discard" : "keep"
       );
+      let subsets = drawTwoFromMeadow
+        ? pickSubsets(
+            orderedOptions,
+            minToSelect,
+            pending.maxToSelect,
+            Infinity,
+            rng
+          )
+        : pickGuidedSubsets(
+            orderedOptions,
+            minToSelect,
+            pending.maxToSelect,
+            () => true,
+            maxPerInput,
+            rng,
+            (c) => c
+          );
       if (allOrNothing) {
         if (
           pending.riverDestinationContext ===
@@ -501,12 +521,28 @@ function getPendingInputMoves(
             return true;
         }
       });
-      return pickSubsets(
-        cardOptions,
+      const rankedOptions = cardOptions.slice().sort((a, b) => {
+        const sa =
+          a === "FROM_DECK"
+            ? 2.5
+            : cardKeepUtility(gameState, player, a.card, false);
+        const sb =
+          b === "FROM_DECK"
+            ? 2.5
+            : cardKeepUtility(gameState, player, b.card, false);
+        return sb - sa;
+      });
+      return pickGuidedSubsets(
+        rankedOptions,
         pending.minToSelect,
         pending.maxToSelect,
+        () => true,
         maxPerInput,
-        rng
+        rng,
+        (opt) =>
+          opt === "FROM_DECK"
+            ? "DECK"
+            : `${opt.source}:${opt.sourceIdx ?? ""}:${opt.card}`
       ).map((selectedCards) => ({
         ...pending,
         clientOptions: { selectedCards },
@@ -523,17 +559,36 @@ function getPendingInputMoves(
         ...pending,
         clientOptions: { selectedCards },
       }));
-    case GameInputType.DISCARD_CARDS:
-      return pickSubsets(
-        player.getCardsInHand(),
-        pending.minCards,
+    case GameInputType.DISCARD_CARDS: {
+      const hand = player.getCardsInHand();
+      let minCards = pending.minCards;
+      const isHaven = pending.locationContext === LocationName.HAVEN;
+      const isForestDiscard =
+        pending.locationContext ===
+          LocationName.FOREST_DISCARD_UP_TO_THREE_CARDS_TO_GAIN_WILD_PER_CARD ||
+        pending.locationContext ===
+          LocationName.FOREST_DISCARD_ANY_THEN_DRAW_TWO_PER_CARD;
+      if (isHaven && hand.length >= 2) {
+        minCards = Math.max(2, minCards);
+      } else if (isForestDiscard && hand.length >= 1) {
+        minCards = Math.max(1, minCards);
+      }
+      const sizeFilter = (k: number) =>
+        isHaven && hand.length >= 2 ? k >= 2 && k % 2 === 0 : true;
+      const rankedHand = rankCards(gameState, player, hand, "discard");
+      return pickGuidedSubsets(
+        rankedHand,
+        minCards,
         pending.maxCards,
+        sizeFilter,
         maxPerInput,
-        rng
+        rng,
+        (c) => c
       ).map((cardsToDiscard) => ({
         ...pending,
         clientOptions: { cardsToDiscard },
       }));
+    }
     case GameInputType.SELECT_RESOURCES: {
       const types: PayableResource[] = pending.specificResource
         ? [pending.specificResource as PayableResource]
@@ -553,9 +608,13 @@ function getPendingInputMoves(
           : pending.maxResources
       );
       // Donating 0 re-asks the same question forever; declining is the SELECT_PLAYER null option.
+      // When gaining free resources from the supply (!toSpend && !onCard), taking fewer than
+      // maxResources is strictly dominated.
       const minResources =
         pending.eventContext === EventName.SPECIAL_A_BRILLIANT_MARKETING_PLAN
           ? Math.max(1, pending.minResources)
+          : !pending.toSpend && !onCard
+          ? pending.maxResources
           : pending.minResources;
       return capList(
         getResourceSplits(limits, minResources, pending.maxResources),
@@ -613,7 +672,12 @@ function canTriggerLocation(
   gameState: GameState,
   location: LocationName
 ): boolean {
-  if (
+  if (location === LocationName.HAVEN) {
+    // Haven yields 1 resource per 2 discarded cards; < 2 cards can only gain 0.
+    if (gameState.getActivePlayer().numCardsInHand < 2) {
+      return false;
+    }
+  } else if (
     LOCATIONS_NEEDING_CARDS_IN_HAND.indexOf(location) !== -1 &&
     gameState.getActivePlayer().numCardsInHand < 1
   ) {
@@ -623,6 +687,186 @@ function canTriggerLocation(
     inputType: GameInputType.PLACE_WORKER,
     clientOptions: { location },
   });
+}
+
+// Fast heuristic value of keeping/acquiring a card, used only to order options
+// before subset capping so top/bottom candidates are never lost to sampling.
+function cardKeepUtility(
+  gameState: GameState,
+  player: Player,
+  cardName: CardName,
+  duplicateInList: boolean
+): number {
+  const card = Card.fromName(cardName);
+  // Dead card: unique card already in our city cannot be played again.
+  if (card.isUnique && player.hasCardInCity(cardName)) {
+    return -20;
+  }
+  if (card.isUnique && duplicateInList) {
+    return -5;
+  }
+  let score = card.baseVP;
+  if (card.isCritter) {
+    if (
+      player.hasUnoccupiedConstruction(CardName.EVERTREE) ||
+      (card.associatedCard.type === "CARD" &&
+        player.hasUnoccupiedConstruction(card.associatedCard.cardName))
+    ) {
+      score += 5;
+    }
+  } else if (card.associatedCard.type === "CARD") {
+    const critter = card.associatedCard.cardName;
+    if (
+      player.getCardsInHand().indexOf(critter) !== -1 ||
+      gameState.meadowCards.indexOf(critter) !== -1
+    ) {
+      score += 2.5;
+    }
+  }
+  const season = player.currentSeason;
+  switch (card.cardType) {
+    case CardType.PRODUCTION:
+      score +=
+        season === Season.WINTER
+          ? 3.5
+          : season === Season.SPRING || season === Season.SUMMER
+          ? 1.8
+          : -0.5;
+      break;
+    case CardType.GOVERNANCE:
+      score += season === Season.WINTER || season === Season.SPRING ? 3.0 : 1.2;
+      break;
+    case CardType.PROSPERITY:
+      score += season === Season.AUTUMN || season === Season.SUMMER ? 3.5 : 2.0;
+      break;
+    default:
+      break;
+  }
+  if (season === Season.AUTUMN && !player.canAffordCard(cardName, "HAND")) {
+    score -= 2.5;
+  }
+  return score;
+}
+
+function rankCards(
+  gameState: GameState,
+  player: Player,
+  cards: readonly CardName[],
+  mode: "discard" | "keep"
+): CardName[] {
+  const seenUnique = new Set<CardName>();
+  const scored = cards.map((cardName, idx) => {
+    const isUnique = Card.fromName(cardName).isUnique;
+    const dup = isUnique && seenUnique.has(cardName);
+    if (isUnique) {
+      seenUnique.add(cardName);
+    }
+    return {
+      cardName,
+      idx,
+      score: cardKeepUtility(gameState, player, cardName, dup),
+    };
+  });
+  scored.sort((a, b) =>
+    mode === "discard"
+      ? a.score - b.score || a.idx - b.idx
+      : b.score - a.score || a.idx - b.idx
+  );
+  return scored.map((x) => x.cardName);
+}
+
+// Like pickSubsets, but filters allowed sizes, deduplicates identical multiset
+// selections before hitting `cap`, and seeds priority prefixes when capped.
+function pickGuidedSubsets<T>(
+  items: readonly T[],
+  minSize: number,
+  maxSize: number,
+  sizeAllowed: (k: number) => boolean,
+  cap: number,
+  rng: Rng,
+  itemKey: (item: T) => string
+): T[][] {
+  const n = items.length;
+  const lo = Math.max(0, minSize);
+  const hi = Math.min(n, maxSize);
+  if (lo > hi) {
+    return [];
+  }
+  const validSizes: number[] = [];
+  let total = 0;
+  for (let k = lo; k <= hi; k++) {
+    if (sizeAllowed(k)) {
+      validSizes.push(k);
+      total += binomial(n, k);
+    }
+  }
+  if (validSizes.length === 0) {
+    return [];
+  }
+  const seen = new Set<string>();
+  const results: T[][] = [];
+  const tryAdd = (indices: number[]) => {
+    const subset = indices.map((i) => items[i]);
+    const sig = subset.map(itemKey).sort().join("|");
+    if (!seen.has(sig)) {
+      seen.add(sig);
+      results.push(subset);
+    }
+  };
+
+  if (total <= cap) {
+    const validSet = new Set(validSizes);
+    const maxValid = validSizes[validSizes.length - 1];
+    const recurse = (start: number, acc: number[]) => {
+      if (validSet.has(acc.length)) {
+        tryAdd(acc);
+      }
+      if (acc.length === maxValid) {
+        return;
+      }
+      for (let i = start; i < n; i++) {
+        acc.push(i);
+        recurse(i + 1, acc);
+        acc.pop();
+      }
+    };
+    recurse(0, []);
+    return results;
+  }
+
+  // 1. Always include the greedy prefix of each valid size (items are already ranked),
+  //    plus 1-swap neighbors around the boundary for local alternatives.
+  for (const k of validSizes) {
+    if (results.length >= cap) {
+      break;
+    }
+    const prefix = Array.from({ length: k }, (_, i) => i);
+    tryAdd(prefix);
+    if (k > 0 && k < n && results.length < Math.ceil(cap * 0.6)) {
+      for (let out = Math.max(0, k - 2); out < k; out++) {
+        for (let rep = k; rep < Math.min(n, k + 3); rep++) {
+          if (results.length >= Math.ceil(cap * 0.6)) {
+            break;
+          }
+          const alt = prefix.slice();
+          alt[out] = rep;
+          alt.sort((a, b) => a - b);
+          tryAdd(alt);
+        }
+      }
+    }
+  }
+
+  // 2. Fill remaining budget with diverse random subsets of valid sizes.
+  const allIdx = items.map((_, i) => i);
+  for (let attempt = 0; attempt < cap * 6 && results.length < cap; attempt++) {
+    const k = validSizes[Math.floor(rng() * validSizes.length)];
+    const subset = shuffle(allIdx, rng)
+      .slice(0, k)
+      .sort((a, b) => a - b);
+    tryAdd(subset);
+  }
+  return results;
 }
 
 // Subsets of `items` (treated as a multiset, by index) with a size in
@@ -770,4 +1014,6 @@ export const legalMovesInternals = {
   getJudgePayments,
   getResourceSplits,
   pickSubsets,
+  pickGuidedSubsets,
+  rankCards,
 };

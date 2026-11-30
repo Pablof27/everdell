@@ -16,19 +16,19 @@ export const BOT_DIFFICULTIES: BotDifficulty[] = [
   {
     name: "Medium",
     botType: "GREEDY",
-    weightsFile: "run1/greedy-evolved.json",
+    weightsFile: "run4/greedy-evolved.json",
   },
   {
     name: "Hard",
     botType: "GREEDY",
-    weightsFile: "run4/greedy-evolved.json",
+    weightsFile: "run6/greedy-evolved.json",
   },
-  // AlphaZero-style search (az-loop run1, generation 3): ~0.3 s per move.
+  // AlphaZero-style search with fast structural cloning (~0.3 s per move).
   {
     name: "Expert",
     botType: "AZ",
     modelFile: "az/expert",
-    simulations: 400,
+    simulations: 600,
     determinizations: 3,
   },
 ];

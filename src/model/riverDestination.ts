@@ -365,6 +365,19 @@ export class RiverDestinationMap {
     });
   }
 
+  clone(): RiverDestinationMap {
+    const spots = {} as RiverDestinationMapSpots;
+    (Object.keys(this.spots) as RiverDestinationSpotName[]).forEach((key) => {
+      const s = this.spots[key];
+      spots[key] = {
+        name: s.name,
+        ambassadors: s.ambassadors.slice(),
+        revealed: s.revealed,
+      };
+    });
+    return new RiverDestinationMap({ spots });
+  }
+
   static fromJSON(json: RiverDestinationMapJSON): RiverDestinationMap {
     return new RiverDestinationMap(json);
   }

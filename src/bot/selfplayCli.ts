@@ -33,6 +33,7 @@ export type SelfPlayRunOptions = {
   outDir: string;
   search: MctsSelfPlayOptions;
   greedyTemperature?: number;
+  gameOptions?: Partial<import("../model/types").GameOptions>;
   info?: Record<string, unknown>;
   onBatch?: (result: SelfPlayResult, done: number) => void;
 };
@@ -54,6 +55,7 @@ export async function runSelfPlay({
   outDir,
   search,
   greedyTemperature,
+  gameOptions,
   info,
   onBatch,
 }: SelfPlayRunOptions): Promise<SelfPlayResult[]> {
@@ -71,6 +73,7 @@ export async function runSelfPlay({
         outFile: path.join(outDir, `batch-${String(b).padStart(5, "0")}.bin`),
         search,
         greedyTemperature,
+        gameOptions,
         info,
       };
       const result = (await pool.run(job)) as SelfPlayResult;
@@ -133,6 +136,9 @@ async function main(): Promise<void> {
       outDir,
       search,
       greedyTemperature: num("greedyTemp", 0),
+      gameOptions: args.startingResources
+        ? { chooseStartingResources: true }
+        : undefined,
       info: { cli: process.argv.slice(2).join(" ") },
       onBatch: (_, done) => {
         const s = (Date.now() - start) / 1000;

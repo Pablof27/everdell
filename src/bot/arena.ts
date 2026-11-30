@@ -240,6 +240,7 @@ export type ArenaExpansions = {
   pearlbrook?: boolean;
   newleaf?: boolean;
   bellfaire?: boolean;
+  chooseStartingResources?: boolean;
 };
 
 // Game options with every module of the chosen expansions.
@@ -247,8 +248,12 @@ export function arenaGameOptions({
   pearlbrook,
   newleaf,
   bellfaire,
+  chooseStartingResources,
 }: ArenaExpansions): Partial<GameOptions> {
   const gameOptions: Partial<GameOptions> = {};
+  if (chooseStartingResources) {
+    gameOptions.chooseStartingResources = true;
+  }
   if (pearlbrook) {
     gameOptions.pearlbrook = true;
   }

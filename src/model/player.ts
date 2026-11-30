@@ -304,13 +304,19 @@ export class Player implements IGameTextEntity {
 
     // If there's an unoccupied Messenger, and this card is a construction, pair them!
     const unpairedMessengers = this.getUnpairedMessengers();
+    const pendingMessengerRelocations = gameState.pendingGameInputs.filter(
+      (inp) =>
+        inp.inputType === GameInputType.SELECT_PLAYED_CARDS &&
+        inp.cardContext === CardName.MESSENGER &&
+        inp.playedCardContext?.cardOwnerId === this.playerId
+    ).length;
 
     if (
-      unpairedMessengers.length !== 0 &&
+      unpairedMessengers.length > pendingMessengerRelocations &&
       card.isConstruction &&
       shouldRelocateMessengers
     ) {
-      const unpairedMessenger = unpairedMessengers[0];
+      const unpairedMessenger = unpairedMessengers[pendingMessengerRelocations];
       this.relocateMessenger(gameState, this, unpairedMessenger, false);
     }
 
@@ -327,7 +333,6 @@ export class Player implements IGameTextEntity {
     addToDiscardPile = true,
     shouldRelocateMessengers = true
   ): CardName[] {
-    const player = gameState.getActivePlayer();
     const { cardName, pairedCards = [] } = playedCardInfo;
 
     const playedCards = this.playedCards[cardName];
@@ -359,7 +364,7 @@ export class Player implements IGameTextEntity {
             "Couldn't find the Construction shared by the Messenger."
           );
         }
-        player.updatePlayedCard(gameState, sharedConstruction, {
+        this.updatePlayedCard(gameState, sharedConstruction, {
           shareSpaceWith: undefined,
         });
       } else {
@@ -373,37 +378,29 @@ export class Player implements IGameTextEntity {
             "Couldn't find the Messenger shared by the Construction."
           );
         }
-        const cardOptions = player
-          .getPlayedConstructions()
-          .filter((playedCard) => {
+        const cardOptions = this.getPlayedConstructions().filter(
+          (playedCard) => {
             return !playedCard.shareSpaceWith;
-          });
+          }
+        );
 
         if (cardOptions.length === 0) {
           // NOTE: Messenger stays in the city!
           // See: https://boardgamegeek.com/thread/2261133/article/32762766#32762766
-          sharedMessenger = player.updatePlayedCard(
-            gameState,
-            sharedMessenger,
-            {
-              shareSpaceWith: undefined,
-            }
-          );
+          sharedMessenger = this.updatePlayedCard(gameState, sharedMessenger, {
+            shareSpaceWith: undefined,
+          });
           gameState.addGameLogFromCard(CardName.MESSENGER, [
             Card.fromName(CardName.MESSENGER),
             " doesn't have a Construction to share a space with. ",
             "It'll share a space with the next played Construction.",
           ]);
         } else {
-          sharedMessenger = player.updatePlayedCard(
-            gameState,
-            sharedMessenger,
-            {
-              shareSpaceWith: undefined,
-            }
-          );
+          sharedMessenger = this.updatePlayedCard(gameState, sharedMessenger, {
+            shareSpaceWith: undefined,
+          });
           if (shouldRelocateMessengers) {
-            this.relocateMessenger(gameState, player, sharedMessenger);
+            this.relocateMessenger(gameState, this, sharedMessenger);
           }
         }
       }
@@ -751,7 +748,9 @@ export class Player implements IGameTextEntity {
   }
 
   getPoints(gameState: GameState): number {
-    const player = this.getPlayerForPoints();
+    const player = gameState.silentSearchMode
+      ? this
+      : this.getPlayerForPoints();
 
     let points = 0;
     points += player.getPointsFromCards(gameState);
@@ -1836,6 +1835,10 @@ export class Player implements IGameTextEntity {
     return this.placedWorkers.filter(this.isRecallableWorker);
   }
 
+  getNumPermanentWorkers(): number {
+    return this.placedWorkers.length - this.getRecallableWorkers().length;
+  }
+
   getPlacedWorker(
     workerPlacementInfo: WorkerPlacementInfo
   ): WorkerPlacementInfo | undefined {
@@ -2076,6 +2079,81 @@ export class Player implements IGameTextEntity {
       );
     }
     this.reservedCard = cardName;
+  }
+
+  setCardsInHandForSearch(cards: CardName[]): void {
+    this.cardsInHand = cards;
+    if (this._numCardsInHand !== null) {
+      this._numCardsInHand = cards.length;
+    }
+  }
+
+  setAdornmentsInHandForSearch(adornments: AdornmentName[]): void {
+    this.adornmentsInHand = adornments;
+    if (this._numAdornmentsInHand !== null) {
+      this._numAdornmentsInHand = adornments.length;
+    }
+  }
+
+  cloneForSearch(): Player {
+    const cloneCardInfo = (info: PlayedCardInfo): PlayedCardInfo => {
+      const out: PlayedCardInfo = { ...info };
+      if (info.resources) {
+        out.resources = { ...info.resources };
+      }
+      if (info.workers) {
+        out.workers = info.workers.slice();
+      }
+      if (info.pairedCards) {
+        out.pairedCards = info.pairedCards.slice();
+      }
+      return out;
+    };
+    const playedCards: Partial<Record<CardName, PlayedCardInfo[]>> = {};
+    (Object.keys(this.playedCards) as CardName[]).forEach((cardName) => {
+      const list = this.playedCards[cardName];
+      if (list) {
+        playedCards[cardName] = list.map(cloneCardInfo);
+      }
+    });
+    const claimedEvents: Partial<Record<EventName, PlayedEventInfo>> = {};
+    (Object.keys(this.claimedEvents) as EventName[]).forEach((eventName) => {
+      const ev = this.claimedEvents[eventName];
+      if (ev) {
+        claimedEvents[eventName] = {
+          ...(ev.storedResources
+            ? { storedResources: { ...ev.storedResources } }
+            : {}),
+          ...(ev.storedCards ? { storedCards: ev.storedCards.slice() } : {}),
+        };
+      }
+    });
+    const placedWorkers: WorkerPlacementInfo[] = this.placedWorkers.map((w) =>
+      w.playedCard ? { playedCard: cloneCardInfo(w.playedCard) } : { ...w }
+    );
+    return new Player({
+      name: this.name,
+      playerSecret: this.playerSecret,
+      playerId: this.playerId,
+      botType: this.botType,
+      playedCards,
+      cardsInHand: this.cardsInHand.slice(),
+      numCardsInHand: this._numCardsInHand,
+      resources: { ...this.resources },
+      currentSeason: this._currentSeason,
+      numWorkers: this.numWorkers,
+      numAmbassadors: this.numAmbassadors,
+      numGoldenLeaf: this._numGoldenLeaf,
+      claimedEvents,
+      placedWorkers,
+      playerStatus: this.playerStatus,
+      adornmentsInHand: this.adornmentsInHand.slice(),
+      numAdornmentsInHand: this._numAdornmentsInHand,
+      playedAdornments: this.playedAdornments.slice(),
+      trainTicketStatus: this._trainTicketStatus,
+      reservedCard: this.reservedCard,
+      claimedVisitors: this.claimedVisitors.slice(),
+    });
   }
 
   toJSON(includePrivate: boolean): PlayerJSON {

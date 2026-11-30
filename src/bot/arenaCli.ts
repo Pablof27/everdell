@@ -55,6 +55,7 @@ async function main(): Promise<void> {
     pearlbrook: !!args.pearlbrook,
     newleaf: !!args.newleaf,
     bellfaire: !!args.bellfaire,
+    chooseStartingResources: !!args.startingResources,
   });
 
   const names = specs.map(

@@ -151,6 +151,13 @@ export class TrainCarTileStack {
     return next;
   }
 
+  clone(): TrainCarTileStack {
+    return new TrainCarTileStack({
+      revealed: [this.revealed[0], this.revealed[1], this.revealed[2]],
+      rest: this.rest.slice(),
+    });
+  }
+
   toJSON(includePrivate: boolean): TrainCarTileStackJSON {
     return cloneDeep({
       revealed: this.revealed,

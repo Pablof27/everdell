@@ -18,35 +18,34 @@ export function determinize(
   viewerPlayerId: string,
   rng: Rng = random
 ): GameState {
-  const json = gameState.toJSON({ includePrivate: true, isRoot: false });
-  const opponents = json.players.filter((p) => p.playerId !== viewerPlayerId);
+  const copy = gameState.cloneForSearch();
+  const opponents = copy.players.filter((p) => p.playerId !== viewerPlayerId);
 
-  const cardPool = [...json.deck.cards];
-  opponents.forEach((p) => cardPool.push(...(p.cardsInHand || [])));
+  const cardPool = [...copy.deck.getCardsRaw()];
+  opponents.forEach((p) => cardPool.push(...p.getCardsInHand()));
   const cards = shuffle(cardPool, rng);
   let idx = 0;
   opponents.forEach((p) => {
-    p.cardsInHand = cards.slice(idx, idx + p.numCardsInHand);
-    idx += p.numCardsInHand;
+    const n = p.numCardsInHand;
+    p.setCardsInHandForSearch(cards.slice(idx, idx + n));
+    idx += n;
   });
-  json.deck.cards = cards.slice(idx);
-  json.deck.numCards = json.deck.cards.length;
+  copy.deck.setCardsRaw(cards.slice(idx));
 
-  if (json.adornmentsPile) {
-    const adornmentPool = [...json.adornmentsPile.cards];
-    opponents.forEach((p) => adornmentPool.push(...p.adornmentsInHand));
+  if (copy.adornmentsPile) {
+    const adornmentPool = [...copy.adornmentsPile.getCardsRaw()];
+    opponents.forEach((p) => adornmentPool.push(...p.getAdornmentsInHand()));
     const adornments = shuffle(adornmentPool, rng);
     let adornmentIdx = 0;
     opponents.forEach((p) => {
-      p.adornmentsInHand = adornments.slice(
-        adornmentIdx,
-        adornmentIdx + p.numAdornmentsInHand
+      const n = p.numAdornmentsInHand;
+      p.setAdornmentsInHandForSearch(
+        adornments.slice(adornmentIdx, adornmentIdx + n)
       );
-      adornmentIdx += p.numAdornmentsInHand;
+      adornmentIdx += n;
     });
-    json.adornmentsPile.cards = adornments.slice(adornmentIdx);
-    json.adornmentsPile.numCards = json.adornmentsPile.cards.length;
+    copy.adornmentsPile.setCardsRaw(adornments.slice(adornmentIdx));
   }
 
-  return GameState.fromJSON(json);
+  return copy;
 }

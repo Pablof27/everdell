@@ -1,4 +1,5 @@
 import expect from "expect.js";
+import cloneDeep from "lodash/cloneDeep";
 import { GameState, gameTextToDebugStr } from "../model/gameState";
 import { Game, createGame } from "../model/game";
 import { Card } from "../model/card";
@@ -27,7 +28,7 @@ import { getLegalMoves, legalMovesInternals } from "./legalMoves";
 import { playGame, runArena } from "./arena";
 import { determinize } from "./determinize";
 import { playBotTurns } from "./botRunner";
-import { handTunedWeights } from "./evaluations";
+import { clampWeights, evaluate, handTunedWeights } from "./evaluations";
 import { BOT_DIFFICULTIES } from "./difficulties";
 import {
   listModelFiles,
@@ -317,6 +318,63 @@ describe("legalMoves", () => {
       expect(moves.length).to.be(10);
       moves.forEach((move) => {
         expect(() => next.next(move)).to.not.throwException();
+      });
+    });
+
+    it("prunes dominated discards at Haven and forest discard locations", () => {
+      const oneCardState = testInitialGameState({
+        meadowCards: [],
+        cardsInHand: [CardName.FARM],
+      });
+      const locsWithOne = getLegalMoves(oneCardState)
+        .filter((m) => m.inputType === GameInputType.PLACE_WORKER)
+        .map((m: any) => m.clientOptions.location);
+      expect(locsWithOne.indexOf(LocationName.HAVEN)).to.be(-1);
+
+      const fiveCardsState = testInitialGameState({
+        meadowCards: [],
+        cardsInHand: [
+          CardName.KING,
+          CardName.FARM,
+          CardName.PALACE,
+          CardName.CASTLE,
+          CardName.MINE,
+        ],
+        forestLocations: [
+          LocationName.FOREST_DISCARD_UP_TO_THREE_CARDS_TO_GAIN_WILD_PER_CARD,
+        ],
+      });
+      // King is already in our city -> dead duplicate in hand should be ranked first to discard.
+      fiveCardsState.getActivePlayer().addToCity(fiveCardsState, CardName.KING);
+
+      const atHaven = fiveCardsState.next({
+        inputType: GameInputType.PLACE_WORKER,
+        clientOptions: { location: LocationName.HAVEN },
+      });
+      const havenMoves = getLegalMoves(atHaven, { maxPerInput: 4 });
+      expect(havenMoves.length > 0).to.be(true);
+      havenMoves.forEach((m: any) => {
+        const len = m.clientOptions.cardsToDiscard.length;
+        expect(len >= 2 && len % 2 === 0).to.be(true);
+      });
+      // First guided discard pair includes the dead duplicate King.
+      expect(
+        (havenMoves[0] as any).clientOptions.cardsToDiscard.indexOf(
+          CardName.KING
+        ) !== -1
+      ).to.be(true);
+
+      const atForest = fiveCardsState.next({
+        inputType: GameInputType.PLACE_WORKER,
+        clientOptions: {
+          location:
+            LocationName.FOREST_DISCARD_UP_TO_THREE_CARDS_TO_GAIN_WILD_PER_CARD,
+        },
+      });
+      const forestMoves = getLegalMoves(atForest);
+      expect(forestMoves.length > 0).to.be(true);
+      forestMoves.forEach((m: any) => {
+        expect(m.clientOptions.cardsToDiscard.length >= 1).to.be(true);
       });
     });
   });
@@ -649,5 +707,96 @@ describe("botCatalog", () => {
         modelFile: "../src/bot/testdata/tiny-model",
       })
     ).to.throwException();
+  });
+});
+
+describe("Phase 1 engine & evaluation improvements", () => {
+  it("nextForSearch matches next bit-for-bit without mutating the parent state", () => {
+    const rng = createSeededRng(17);
+    let normal = withRng(createSeededRng(99), () =>
+      GameState.initialGameState({
+        players: [createPlayer("A"), createPlayer("B")],
+        gameOptions: { pearlbrook: true, chooseStartingResources: true },
+      })
+    );
+    let fast = normal.cloneForSearch();
+    for (let step = 0; step < 40 && !normal.isGameOver(); step++) {
+      const snapshotBefore = JSON.stringify(
+        fast.toJSON({ includePrivate: true, isRoot: false })
+      );
+      const moves = getLegalMoves(normal, {
+        rng: createSeededRng(1000 + step),
+      });
+      const chosen = moves[Math.floor(rng() * moves.length)];
+      const mNorm = cloneDeep(chosen);
+      const mFast = cloneDeep(chosen);
+      normal = withRng(createSeededRng(2000 + step), () =>
+        normal.next(mNorm, true, true)
+      );
+      const child = withRng(createSeededRng(2000 + step), () =>
+        fast.nextForSearch(mFast as any)
+      );
+      // Parent must remain untouched.
+      expect(
+        JSON.stringify(fast.toJSON({ includePrivate: true, isRoot: false }))
+      ).to.be(snapshotBefore);
+      fast = child;
+      expect(
+        JSON.stringify(fast.toJSON({ includePrivate: true, isRoot: false }))
+      ).to.be(
+        JSON.stringify(normal.toJSON({ includePrivate: true, isRoot: false }))
+      );
+    }
+  });
+
+  it("only queues one relocation per unpaired Messenger when multiple constructions enter", () => {
+    const gs = testInitialGameState({ gameOptions: { pearlbrook: true } });
+    const player = gs.getActivePlayer();
+    player.addToCity(gs, CardName.FARM);
+    const messenger = player.addToCity(gs, CardName.MESSENGER);
+    player.updatePlayedCard(gs, player.getFirstPlayedCard(CardName.FARM), {
+      shareSpaceWith: CardName.MESSENGER,
+    });
+    player.updatePlayedCard(gs, messenger, { shareSpaceWith: CardName.FARM });
+    // Destroy Farm so Messenger becomes unpaired with no constructions left.
+    player.removeCardFromCity(gs, player.getFirstPlayedCard(CardName.FARM));
+    expect(player.getUnpairedMessengers().length).to.be(1);
+    // Adding two constructions before resolving pending inputs queues only 1 relocation.
+    player.addToCity(gs, CardName.MINE, true);
+    player.addToCity(gs, CardName.RESIN_REFINERY, true);
+    const relocations = gs.pendingGameInputs.filter(
+      (inp) => inp.cardContext === CardName.MESSENGER
+    );
+    expect(relocations.length).to.be(1);
+  });
+
+  it("evaluate avoids terminal -10x opponent cliff and clampWeights enforces sign bounds", () => {
+    const gs = testInitialGameState();
+    const [me, opp] = gs.players;
+    me.gainResources(gs, { [ResourceType.VP]: 40 });
+    opp.gainResources(gs, { [ResourceType.VP]: 45 });
+    const w = handTunedWeights();
+    // End both players so isGameOver() becomes true.
+    const json = gs.toJSON({ includePrivate: true, isRoot: false });
+    json.players[0].playerStatus = "GAME_ENDED" as any;
+    json.players[1].playerStatus = "GAME_ENDED" as any;
+    const ended = GameState.fromJSON(json);
+    const vLoseBy5 = evaluate(ended, me.playerId, w);
+
+    // Gifting +1 VP to opponent must strictly worsen evaluation (no -10x cliff).
+    const jsonWorse = ended.toJSON({ includePrivate: true, isRoot: false });
+    jsonWorse.players[1].resources[ResourceType.VP] = 46;
+    const endedWorse = GameState.fromJSON(jsonWorse);
+    expect(vLoseBy5 > evaluate(endedWorse, me.playerId, w)).to.be(true);
+
+    const bad = w.map((row) =>
+      row.map((_, idx) => (idx === row.length - 1 ? 0.9 : -5))
+    );
+    const clamped = clampWeights(bad);
+    clamped.forEach((row) => {
+      expect(row[0]).to.be(1);
+      expect(row[5] >= 0).to.be(true); // handCards >= 0
+      expect(row[row.length - 1] < 0).to.be(true); // bestOponentsPoints < 0
+    });
   });
 });

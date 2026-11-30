@@ -210,6 +210,7 @@ export class GameState {
 
   readonly stationCards: (CardName | null)[];
   readonly visitorStack: VisitorStack | null;
+  readonly silentSearchMode: boolean;
 
   constructor({
     gameStateId,
@@ -230,6 +231,7 @@ export class GameState {
     trainCarTileStack = null,
     visitorStack = null,
     gameStateForUndo = null,
+    silentSearchMode = false,
   }: {
     gameStateId: number;
     activePlayerId?: Player["playerId"];
@@ -249,6 +251,7 @@ export class GameState {
     gameLog: GameLogEntry[];
     gameOptions?: Partial<GameOptions>;
     gameStateForUndo?: GameState | null;
+    silentSearchMode?: boolean;
   }) {
     this.gameStateId = gameStateId;
     this.players = players;
@@ -267,7 +270,14 @@ export class GameState {
     this.trainCarTileStack = trainCarTileStack;
     this.visitorStack = visitorStack;
     this.gameStateForUndo = gameStateForUndo;
-    this.gameOptions = defaultGameOptions(gameOptions);
+    this.silentSearchMode = silentSearchMode;
+    this.gameOptions = silentSearchMode
+      ? (gameOptions as GameOptions)
+      : defaultGameOptions(gameOptions);
+  }
+
+  private isLoggingEnabled(): boolean {
+    return !this.silentSearchMode || !!gameLogListener || PRINT_GAME_LOGS;
   }
 
   get activePlayerId(): string {
@@ -286,6 +296,9 @@ export class GameState {
     name: TrainCarTileName,
     args: Parameters<typeof toGameText>[0]
   ): void {
+    if (!this.isLoggingEnabled()) {
+      return;
+    }
     if (typeof args === "string") {
       this.addGameLog([TrainCarTile.fromName(name), ": ", args]);
     } else {
@@ -297,6 +310,9 @@ export class GameState {
     name: RiverDestinationSpotName,
     args: Parameters<typeof toGameText>[0]
   ): void {
+    if (!this.isLoggingEnabled()) {
+      return;
+    }
     if (typeof args === "string") {
       this.addGameLog([RiverDestinationSpot.fromName(name), ": ", args]);
     } else {
@@ -308,6 +324,9 @@ export class GameState {
     name: RiverDestinationName,
     args: Parameters<typeof toGameText>[0]
   ): void {
+    if (!this.isLoggingEnabled()) {
+      return;
+    }
     if (typeof args === "string") {
       this.addGameLog([RiverDestination.fromName(name), ": ", args]);
     } else {
@@ -319,6 +338,9 @@ export class GameState {
     adornment: AdornmentName,
     args: Parameters<typeof toGameText>[0]
   ): void {
+    if (!this.isLoggingEnabled()) {
+      return;
+    }
     if (typeof args === "string") {
       this.addGameLog([Adornment.fromName(adornment), ": ", args]);
     } else {
@@ -330,6 +352,9 @@ export class GameState {
     card: CardName,
     args: Parameters<typeof toGameText>[0]
   ): void {
+    if (!this.isLoggingEnabled()) {
+      return;
+    }
     if (typeof args === "string") {
       this.addGameLog([Card.fromName(card), ": ", args]);
     } else {
@@ -341,6 +366,9 @@ export class GameState {
     location: LocationName,
     args: Parameters<typeof toGameText>[0]
   ): void {
+    if (!this.isLoggingEnabled()) {
+      return;
+    }
     if (typeof args === "string") {
       this.addGameLog([Location.fromName(location), ": ", args]);
     } else {
@@ -352,6 +380,9 @@ export class GameState {
     event: EventName,
     args: Parameters<typeof toGameText>[0]
   ): void {
+    if (!this.isLoggingEnabled()) {
+      return;
+    }
     if (typeof args === "string") {
       this.addGameLog([Event.fromName(event), ": ", args]);
     } else {
@@ -360,6 +391,9 @@ export class GameState {
   }
 
   addGameLog(args: Parameters<typeof toGameText>[0]): void {
+    if (!this.isLoggingEnabled()) {
+      return;
+    }
     const logSize = this.gameLog.length;
     if (logSize > MAX_GAME_LOG_BUFFER) {
       this.gameLog.splice(0, Math.floor(MAX_GAME_LOG_BUFFER / 2));
@@ -581,6 +615,47 @@ export class GameState {
     return GameState.fromJSON(gameStateJSON);
   }
 
+  cloneForSearch(incrementId = false): GameState {
+    const locationsMap: LocationNameToPlayerIds = {};
+    (Object.keys(this.locationsMap) as LocationName[]).forEach((loc) => {
+      const arr = this.locationsMap[loc];
+      if (arr) {
+        locationsMap[loc] = arr.slice();
+      }
+    });
+    return new GameState({
+      gameStateId: incrementId ? this.gameStateId + 1 : this.gameStateId,
+      activePlayerId: this._activePlayerId,
+      players: this.players.map((p) => p.cloneForSearch()),
+      meadowCards: this.meadowCards.slice(),
+      stationCards: this.stationCards.slice(),
+      discardPile: this.discardPile.clone(),
+      deck: this.deck.clone(),
+      locationsMap,
+      eventsMap: { ...this.eventsMap },
+      adornmentsPile: this.adornmentsPile ? this.adornmentsPile.clone() : null,
+      riverDestinationMap: this.riverDestinationMap
+        ? this.riverDestinationMap.clone()
+        : null,
+      trainCarTileStack: this.trainCarTileStack
+        ? this.trainCarTileStack.clone()
+        : null,
+      visitorStack: this.visitorStack ? this.visitorStack.clone() : null,
+      pendingGameInputs:
+        this.pendingGameInputs.length === 0
+          ? []
+          : cloneDeep(this.pendingGameInputs),
+      playedGameInputs:
+        this.playedGameInputs.length === 0
+          ? []
+          : cloneDeep(this.playedGameInputs),
+      gameLog: [],
+      gameOptions: this.gameOptions,
+      gameStateForUndo: null,
+      silentSearchMode: true,
+    });
+  }
+
   private cloneAndIncrementGameStateId(): GameState {
     const gameStateJSON = this.toJSON({ includePrivate: true, isRoot: true });
     gameStateJSON.gameStateId += 1;
@@ -604,7 +679,9 @@ export class GameState {
       throw new Error(paymentOptionsError);
     }
 
-    this.addGameLog(this.playCardInputLog(gameInput));
+    if (this.isLoggingEnabled()) {
+      this.addGameLog(this.playCardInputLog(gameInput));
+    }
 
     player.payForCard(this, gameInput);
     if (
@@ -1436,6 +1513,10 @@ export class GameState {
     this.playedGameInputs.push(gameInput);
   }
 
+  nextForSearch(gameInput: Exclude<GameInput, GameInputUndo>): GameState {
+    return this.cloneForSearch(true).nextInner(gameInput, true, true);
+  }
+
   next(gameInput: GameInput, autoAdvance = true, skipUndo = false): GameState {
     if (gameInput.inputType === GameInputType.UNDO) {
       if (!this.gameStateForUndo) {
@@ -1452,7 +1533,10 @@ export class GameState {
     if (this.gameOptions.allowUndo && !skipUndo) {
       this.gameStateForUndo = this.clone();
     }
-    const nextState = this.cloneAndIncrementGameStateId();
+    const nextState =
+      this.silentSearchMode && skipUndo && !this.isLoggingEnabled()
+        ? this.cloneForSearch(true)
+        : this.cloneAndIncrementGameStateId();
     return nextState.nextInner(gameInput, autoAdvance, skipUndo);
   }
 
@@ -1703,7 +1787,7 @@ export class GameState {
   }
 
   private handleGameOver(): void {
-    if (this.isGameOver()) {
+    if (this.isGameOver() && this.isLoggingEnabled()) {
       this.addGameLog("Game over");
 
       this.players.forEach((player) => {

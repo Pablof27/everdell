@@ -38,6 +38,18 @@ export class CardStack<T> {
     this.cards.push(cardName);
   }
 
+  getCardsRaw(): readonly T[] {
+    return this.cards;
+  }
+
+  setCardsRaw(cards: T[]): void {
+    this.cards = cards;
+  }
+
+  clone(): CardStack<T> {
+    return new CardStack({ name: this.name, cards: this.cards.slice() });
+  }
+
   toJSON(includePrivate: boolean): CardStackJSON<T> {
     return cloneDeep({
       name: this.name,

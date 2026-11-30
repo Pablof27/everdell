@@ -4,10 +4,14 @@ import { Weights } from "./evaluations";
 import { evaluateWeights, FitnessResult } from "./fitness";
 import { GreedyBot } from "./greedyBot";
 
+export type StartingResourcesMode = "mixed" | "on" | "off";
+
 export type WorkerJob = {
   id: number;
   weights: Weights;
   referenceWeights: Weights;
+  opponentPool?: Weights[];
+  startingResources?: StartingResourcesMode;
   seeds: number[];
 };
 
@@ -35,7 +39,8 @@ process.on("message", (job: WorkerJob) => {
     reply = {
       id: job.id,
       result: {
-        meanMargin: parts.reduce((s, p) => s + p.meanMargin * p.games, 0) / games,
+        meanMargin:
+          parts.reduce((s, p) => s + p.meanMargin * p.games, 0) / games,
         winRate: parts.reduce((s, p) => s + p.winRate * p.games, 0) / games,
         games,
         points: parts.flatMap((p) => p.points),
@@ -51,13 +56,25 @@ process.on("message", (job: WorkerJob) => {
 process.on("disconnect", () => process.exit(0));
 
 function evaluateSeed(job: WorkerJob, seed: number): FitnessResult {
+  const pool =
+    job.opponentPool && job.opponentPool.length > 0
+      ? job.opponentPool
+      : [job.referenceWeights];
+  const refWeights = pool[Math.abs(seed) % pool.length];
+  const mode = job.startingResources ?? "off";
+  const chooseStartingResources =
+    mode === "on" ? true : mode === "mixed" ? (seed & 1) === 0 : false;
   return evaluateWeights(job.weights, {
     reference: (seat, s) =>
       new GreedyBot({
         name: "Reference",
         rng: createSeededRng(s * 13 + seat),
-        weights: job.referenceWeights,
+        weights: refWeights,
+        numDeterminizations: 1,
       }),
     seeds: [seed],
+    gameOptions: chooseStartingResources
+      ? { chooseStartingResources: true }
+      : {},
   });
 }
