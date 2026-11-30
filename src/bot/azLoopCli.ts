@@ -96,6 +96,9 @@ async function main(): Promise<void> {
   const str = (key: string, def: string) =>
     args[key] === undefined || args[key] === true ? def : String(args[key]);
 
+  const bool = (key: string, def: boolean) =>
+    args[key] === undefined ? def : args[key] !== "0" && args[key] !== "false";
+
   const run = str("run", "run1");
   const modelRoot = path.join("weights", "az", run);
   const dataRoot = path.join("data", "az", run);
@@ -104,12 +107,19 @@ async function main(): Promise<void> {
   const numGames = num("games", 1000);
   const sims = num("sims", 200);
   const gateSims = num("gateSims", sims);
+  const dets = num("dets", 1);
+  const gumbel = bool("gumbel", false);
+  const ismcts = bool("ismcts", false);
   const window = num("window", 3000);
   const seed = num("seed", 1);
+  const baseLr = num("lr", 0.001);
+  const minLr = num("minLr", baseLr);
   const numWorkers = Math.max(1, num("workers", os.cpus().length - 1));
   const search: MctsSelfPlayOptions = {
     simulations: sims,
-    determinizations: 1,
+    determinizations: dets,
+    gumbel,
+    ismcts,
     dirichletAlpha: num("alpha", 1),
     dirichletEpsilon: num("epsilon", 0.25),
     temperatureDecisions: num("tempMoves", 30),
@@ -120,17 +130,27 @@ async function main(): Promise<void> {
     .split(",")
     .filter((s) => s)
     .map(parseBotSpec);
-  const trainArgs = [
+  const archArgs = [
+    "--arch",
+    str("arch", "resnet"),
+    "--width",
+    str("width", "256"),
+    "--blocks",
+    str("blocks", "2"),
+    "--hidden",
+    str("hidden", "256,128"),
+  ];
+  const baseTrainArgs = [
     "--window",
     String(window),
     "--epochs",
     str("epochs", "1"),
-    "--lr",
-    str("lr", "0.001"),
     "--batch",
     str("batch", "1024"),
     "--q-weight",
     str("qWeight", "0.25"),
+    "--margin-blend",
+    str("marginBlend", "0.25"),
   ];
 
   fs.mkdirSync(modelRoot, { recursive: true });
@@ -142,7 +162,9 @@ async function main(): Promise<void> {
     botType: "AZ",
     modelFile: dir,
     simulations,
-    determinizations: 1,
+    determinizations: ismcts ? Math.max(dets, 4) : 1,
+    gumbel,
+    ismcts,
   });
   const startingResources =
     args.startingResources === undefined
@@ -173,18 +195,37 @@ async function main(): Promise<void> {
     } else {
       const gen0 = path.join(modelRoot, genName(0));
       const warmGames = num("warmGames", 0);
-      const warmDir = path.join(dataRoot, "warm");
-      if (warmGames > 0) {
+      const warmDataArg = str("warmData", "");
+      const warmDir = warmDataArg || path.join(dataRoot, "warm");
+      if (warmGames > 0 || warmDataArg) {
         const warmBot = parseBotSpec(
           str("warmBot", "GREEDY:weights/run6/greedy-evolved.json")
         );
         const existing = fs.existsSync(warmDir)
-          ? fs.readdirSync(warmDir).filter((f) => f.endsWith(".bin")).length
+          ? fs
+              .readdirSync(warmDir)
+              .filter(
+                (f) =>
+                  f.endsWith(".bin") ||
+                  fs.statSync(path.join(warmDir, f)).isDirectory()
+              ).length
           : 0;
         if (existing > 0) {
           console.log(
             `Warm start: reusing the ${existing} files in ${warmDir}`
           );
+          if (warmDir !== path.join(dataRoot, "warm")) {
+            const localWarm = path.join(dataRoot, "warm");
+            fs.mkdirSync(localWarm, { recursive: true });
+            fs.readdirSync(warmDir)
+              .filter((f) => f.endsWith(".bin"))
+              .forEach((f) => {
+                const dst = path.join(localWarm, f);
+                if (!fs.existsSync(dst)) {
+                  fs.copyFileSync(path.join(warmDir, f), dst);
+                }
+              });
+          }
         } else {
           console.log(
             `Warm start: ${warmGames} games of ${formatBotSpec(warmBot)}`
@@ -206,14 +247,17 @@ async function main(): Promise<void> {
         await runPython(python, [
           "train/train.py",
           "--data",
-          warmDir,
+          path.join(dataRoot, "warm"),
+          "--encoding",
+          path.join(dataRoot, "encoding.json"),
           "--out",
           gen0,
-          "--hidden",
-          str("hidden", "256,128"),
+          ...archArgs,
           "--tag",
           `${run}/warm`,
-          ...trainArgs,
+          ...baseTrainArgs,
+          "--lr",
+          String(baseLr),
           "--window",
           "0",
           "--epochs",
@@ -227,8 +271,7 @@ async function main(): Promise<void> {
           path.join(dataRoot, "encoding.json"),
           "--out",
           gen0,
-          "--hidden",
-          str("hidden", "256,128"),
+          ...archArgs,
           "--seed",
           String(seed),
           "--tag",
@@ -300,6 +343,10 @@ async function main(): Promise<void> {
       console.log("\n" + summarizeSelfPlay(selfPlay));
 
       // 2. Train a candidate from the latest candidate.
+      const progress =
+        generations <= 1 ? 0 : (gen - 1) / Math.max(1, generations - 1);
+      const genLr =
+        minLr + 0.5 * (baseLr - minLr) * (1 + Math.cos(Math.PI * progress));
       const candidateDir = path.join(modelRoot, name);
       await runPython(python, [
         "train/train.py",
@@ -313,23 +360,32 @@ async function main(): Promise<void> {
         String(seed + gen),
         "--tag",
         `${run}/${name}`,
-        ...trainArgs,
+        ...baseTrainArgs,
+        "--lr",
+        genLr.toFixed(6),
       ]);
       const metrics = readMetrics(candidateDir).heldOut || {};
 
-      // 3. Gate against the best.
-      const gate = await match(
-        [azSpec(candidateDir, gateSims), azSpec(bestDir, gateSims)],
-        num("gateGames", 200),
-        1_000_000 * gen + 1
-      );
-      const gateWinRate = gate.wins[0] / Math.max(1, gate.numGames);
-      const accepted = gateWinRate >= num("gateThreshold", 0.55);
-      console.log(
-        `gate: ${name} wins ${(100 * gateWinRate).toFixed(1)}% of ` +
-          `${gate.numGames} games against ${state.best} -> ` +
-          (accepted ? "accepted" : "rejected")
-      );
+      // 3. Gate against the best (or continuous training when gateGames <= 0).
+      const gateGames = num("gateGames", 200);
+      let gateWinRate = NaN;
+      let accepted = true;
+      if (gateGames > 0) {
+        const gate = await match(
+          [azSpec(candidateDir, gateSims), azSpec(bestDir, gateSims)],
+          gateGames,
+          1_000_000 * gen + 1
+        );
+        gateWinRate = gate.wins[0] / Math.max(1, gate.numGames);
+        accepted = gateWinRate >= num("gateThreshold", 0.55);
+        console.log(
+          `gate: ${name} wins ${(100 * gateWinRate).toFixed(1)}% of ` +
+            `${gate.numGames} games against ${state.best} -> ` +
+            (accepted ? "accepted" : "rejected")
+        );
+      } else {
+        console.log(`continuous: promoting ${name} -> best`);
+      }
       if (accepted) {
         copyModel(candidateDir, bestDir);
         state.best = name;
@@ -366,7 +422,7 @@ async function main(): Promise<void> {
         gen,
         state.best,
         accepted ? 1 : 0,
-        gateWinRate.toFixed(3),
+        Number.isFinite(gateWinRate) ? gateWinRate.toFixed(3) : "",
         games,
         selfPlay.reduce((n, r) => n + r.positions, 0),
         mean(selfPlay.flatMap((r) => r.points.flat())).toFixed(2),

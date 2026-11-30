@@ -37,6 +37,8 @@ export type BotSpec = {
   resolvePending?: boolean;
   greedyPriors?: "none" | "pending" | "all";
   priorTemperature?: number;
+  gumbel?: boolean;
+  ismcts?: boolean;
 };
 
 const NUMERIC_KEYS: Record<string, keyof BotSpec> = {
@@ -85,6 +87,10 @@ export function parseBotSpec(text: string): BotSpec {
       spec.greedyPriors = value as BotSpec["greedyPriors"];
     } else if (key === "resolve") {
       spec.resolvePending = value === "1" || value === "true";
+    } else if (key === "gumbel") {
+      spec.gumbel = value === "1" || value === "true";
+    } else if (key === "ismcts") {
+      spec.ismcts = value === "1" || value === "true";
     } else if (NUMERIC_KEYS[key]) {
       const num = Number(value);
       if (!Number.isFinite(num)) {
@@ -125,6 +131,12 @@ export function formatBotSpec(spec: BotSpec): string {
   if (spec.greedyPriors !== undefined) {
     parts.push(`priors=${spec.greedyPriors}`);
   }
+  if (spec.gumbel !== undefined) {
+    parts.push(`gumbel=${spec.gumbel ? 1 : 0}`);
+  }
+  if (spec.ismcts !== undefined) {
+    parts.push(`ismcts=${spec.ismcts ? 1 : 0}`);
+  }
   return parts.join(":");
 }
 
@@ -163,5 +175,7 @@ export function botFromSpec(spec: BotSpec, rng: Rng): Bot {
     resolvePending: spec.resolvePending,
     greedyPriors: spec.greedyPriors,
     priorTemperature: spec.priorTemperature,
+    gumbel: spec.gumbel,
+    ismcts: spec.ismcts,
   });
 }

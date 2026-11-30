@@ -118,10 +118,23 @@ export function resolveBotChoice(choice: BotChoice): ResolvedBot {
       modelFile,
       simulations,
       determinizations,
+      gumbel,
+      ismcts,
     } = config;
     const bot = resolveBotChoice({ botType, weightsFile, modelFile });
-    if (simulations !== undefined || determinizations !== undefined) {
-      bot.botConfig = { ...bot.botConfig, simulations, determinizations };
+    if (
+      simulations !== undefined ||
+      determinizations !== undefined ||
+      gumbel !== undefined ||
+      ismcts !== undefined
+    ) {
+      bot.botConfig = {
+        ...bot.botConfig,
+        ...(simulations !== undefined ? { simulations } : {}),
+        ...(determinizations !== undefined ? { determinizations } : {}),
+        ...(gumbel !== undefined ? { gumbel } : {}),
+        ...(ismcts !== undefined ? { ismcts } : {}),
+      };
     }
     return bot;
   }
@@ -219,6 +232,8 @@ export function botConfigOptions(
   return {
     simulations: config.simulations,
     determinizations: config.determinizations,
+    gumbel: config.gumbel,
+    ismcts: config.ismcts,
     model: config.modelFile
       ? loadModel(modelManifestFile(config.modelFile))
       : undefined,

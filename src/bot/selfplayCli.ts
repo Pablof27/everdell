@@ -118,6 +118,8 @@ async function main(): Promise<void> {
     temperatureDecisions: num("tempMoves", 30),
     fullSearchProb: num("fullProb", 1),
     fastSimulations: num("fastSims", Math.round(num("sims", 200) / 4)),
+    gumbel: args.gumbel !== undefined ? args.gumbel !== "0" : !!spec.gumbel,
+    ismcts: args.ismcts !== undefined ? args.ismcts !== "0" : !!spec.ismcts,
   };
   const numWorkers = Math.max(1, num("workers", os.cpus().length - 1));
   const pool = createBotWorkerPool(numWorkers);

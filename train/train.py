@@ -188,7 +188,7 @@ class Dataset:
             )
         return target
 
-    def batch(self, idx, device, q_weight=0.0):
+    def batch(self, idx, device, q_weight=0.0, margin_blend=0.0):
         x = torch.from_numpy(self.states[idx].astype(np.float32) * self.inv_scales)
         mask = np.unpackbits(self.legal_mask[idx], axis=1, bitorder="little")
         mask = torch.from_numpy(mask[:, : self.num_keys].astype(bool))
@@ -200,6 +200,9 @@ class Dataset:
         has_msize = (hm & 1) != 0
         has_melem = (hm & 2) != 0
         z = self.z[idx]
+        if margin_blend > 0:
+            shaped = np.tanh(self.margin[idx] / 12.0)
+            z = (1.0 - margin_blend) * z + margin_blend * shaped
         if q_weight > 0:
             q = self.root_value[idx]
             z = np.where(np.isnan(q), z, (1 - q_weight) * z + q_weight * q)
@@ -241,6 +244,47 @@ def select_files(data_dirs, window_games):
 # ---------------------------------------------------------------------------
 
 
+class ResBlock(nn.Module):
+    def __init__(self, width, eps=1e-5):
+        super().__init__()
+        self.fc1 = nn.Linear(width, width)
+        self.ln1 = nn.LayerNorm(width, eps=eps)
+        self.fc2 = nn.Linear(width, width)
+        self.ln2 = nn.LayerNorm(width, eps=eps)
+        self.eps = eps
+
+    def forward(self, x):
+        h = F.relu(self.ln1(self.fc1(x)))
+        h = self.ln2(self.fc2(h))
+        return F.relu(x + h)
+
+
+class ResNet(nn.Module):
+    def __init__(self, state_dim, num_keys, num_mkeys, width=256, blocks=2, eps=1e-5):
+        super().__init__()
+        self.width = width
+        self.num_blocks = blocks
+        self.eps = eps
+        self.fc1 = nn.Linear(state_dim, width)
+        self.ln1 = nn.LayerNorm(width, eps=eps)
+        self.blocks = nn.ModuleList([ResBlock(width, eps=eps) for _ in range(blocks)])
+        self.policy = nn.Linear(width, num_keys)
+        self.marginal = nn.Linear(width, num_mkeys)
+        self.value = nn.Linear(width, 1)
+        self.margin = nn.Linear(width, 1)
+
+    def forward(self, x):
+        h = F.relu(self.ln1(self.fc1(x)))
+        for block in self.blocks:
+            h = block(h)
+        return (
+            self.policy(h),
+            self.marginal(h),
+            torch.tanh(self.value(h)).squeeze(-1),
+            self.margin(h).squeeze(-1),
+        )
+
+
 class Net(nn.Module):
     def __init__(self, state_dim, num_keys, num_mkeys, hidden=(256, 128)):
         super().__init__()
@@ -265,6 +309,30 @@ class Net(nn.Module):
         )
 
 
+def build_net(args, encoding):
+    state_dim = encoding["stateDim"]
+    num_keys = len(encoding["keys"])
+    num_mkeys = len(encoding["marginalKeys"])
+    if args.init:
+        with open(args.init) as f:
+            manifest = json.load(f)
+        has_res = any(
+            l.get("type") in ("layernorm", "resblock")
+            for l in manifest["layers"]
+        )
+        if has_res:
+            width = manifest["layers"][0]["out"]
+            blocks = sum(1 for l in manifest["layers"] if l.get("type") == "resblock")
+            return ResNet(state_dim, num_keys, num_mkeys, width=width, blocks=blocks)
+        heads = set(manifest["heads"].values())
+        hidden = tuple(l["out"] for l in manifest["layers"] if l["name"] not in heads)
+        return Net(state_dim, num_keys, num_mkeys, hidden)
+    if args.arch == "resnet":
+        return ResNet(state_dim, num_keys, num_mkeys, width=args.width, blocks=args.blocks)
+    hidden = tuple(int(h) for h in args.hidden.split(","))
+    return Net(state_dim, num_keys, num_mkeys, hidden)
+
+
 def json_default(o):
     """numpy scalars and arrays (in the metrics) as plain JSON values."""
     if hasattr(o, "tolist"):
@@ -272,26 +340,70 @@ def json_default(o):
     raise TypeError(f"{type(o).__name__} is not JSON serializable")
 
 
+def _pack_linear(chunks, offset, layer):
+    w = layer.weight.detach().cpu().numpy().astype("<f4")
+    b = layer.bias.detach().cpu().numpy().astype("<f4")
+    off_w = offset
+    off_b = offset + w.size
+    chunks += [w.ravel(), b.ravel()]
+    return off_w, off_b, offset + w.size + b.size, int(w.shape[1]), int(w.shape[0])
+
+
+def _pack_ln(chunks, offset, ln):
+    g = ln.weight.detach().cpu().numpy().astype("<f4")
+    b = ln.bias.detach().cpu().numpy().astype("<f4")
+    off_g = offset
+    off_b = offset + g.size
+    chunks += [g.ravel(), b.ravel()]
+    return off_g, off_b, offset + g.size + b.size, int(g.shape[0])
+
+
 def export_model(net, encoding, out_dir, info, test_inputs=None):
     """model.json + model.bin (+ test_vectors.json) in the format of network.ts."""
     os.makedirs(out_dir, exist_ok=True)
-    named = [(f"fc{i + 1}", layer, "relu") for i, layer in enumerate(net.trunk)]
-    named += [
-        ("policy", net.policy, "linear"),
-        ("marginal", net.marginal, "linear"),
-        ("value", net.value, "linear"),
-        ("margin", net.margin, "linear"),
-    ]
     chunks, layers, offset = [], [], 0
-    for name, layer, activation in named:
-        w = layer.weight.detach().cpu().numpy().astype("<f4")  # (out, in), row-major
-        b = layer.bias.detach().cpu().numpy().astype("<f4")
+    if isinstance(net, ResNet):
+        off_w, off_b, offset, in_d, out_d = _pack_linear(chunks, offset, net.fc1)
         layers.append({
-            "name": name, "in": int(w.shape[1]), "out": int(w.shape[0]),
-            "offsetW": offset, "offsetB": offset + w.size, "activation": activation,
+            "name": "fc1", "type": "linear", "in": in_d, "out": out_d,
+            "offsetW": off_w, "offsetB": off_b, "activation": "linear",
         })
-        chunks += [w.ravel(), b.ravel()]
-        offset += w.size + b.size
+        off_g, off_lb, offset, ln_d = _pack_ln(chunks, offset, net.ln1)
+        layers.append({
+            "name": "ln1", "type": "layernorm", "in": ln_d, "out": ln_d,
+            "offsetW": off_g, "offsetB": off_lb, "eps": net.eps, "activation": "relu",
+        })
+        for i, block in enumerate(net.blocks):
+            w1, b1, offset, _, d = _pack_linear(chunks, offset, block.fc1)
+            lg1, lb1, offset, _ = _pack_ln(chunks, offset, block.ln1)
+            w2, b2, offset, _, _ = _pack_linear(chunks, offset, block.fc2)
+            lg2, lb2, offset, _ = _pack_ln(chunks, offset, block.ln2)
+            layers.append({
+                "name": f"res{i + 1}", "type": "resblock", "in": d, "out": d,
+                "offsetW": w1, "offsetB": b1,
+                "offsetLN1W": lg1, "offsetLN1B": lb1,
+                "offsetW2": w2, "offsetB2": b2,
+                "offsetLN2W": lg2, "offsetLN2B": lb2,
+                "eps": block.eps, "activation": "relu",
+            })
+    else:
+        for i, layer in enumerate(net.trunk):
+            off_w, off_b, offset, in_d, out_d = _pack_linear(chunks, offset, layer)
+            layers.append({
+                "name": f"fc{i + 1}", "in": in_d, "out": out_d,
+                "offsetW": off_w, "offsetB": off_b, "activation": "relu",
+            })
+    for name, head in [
+        ("policy", net.policy),
+        ("marginal", net.marginal),
+        ("value", net.value),
+        ("margin", net.margin),
+    ]:
+        off_w, off_b, offset, in_d, out_d = _pack_linear(chunks, offset, head)
+        layers.append({
+            "name": name, "in": in_d, "out": out_d,
+            "offsetW": off_w, "offsetB": off_b, "activation": "linear",
+        })
     params = np.concatenate(chunks).astype("<f4")
     params.tofile(os.path.join(out_dir, "model.bin"))
     manifest = {
@@ -331,30 +443,60 @@ def export_model(net, encoding, out_dir, info, test_inputs=None):
     return manifest
 
 
+def _copy_linear(params, off_w, off_b, in_d, out_d, layer):
+    w = params[off_w : off_w + in_d * out_d]
+    b = params[off_b : off_b + out_d]
+    layer.weight.copy_(torch.from_numpy(w.reshape(out_d, in_d).copy()))
+    layer.bias.copy_(torch.from_numpy(b.copy()))
+
+
+def _copy_ln(params, off_g, off_b, d, ln):
+    g = params[off_g : off_g + d]
+    b = params[off_b : off_b + d]
+    ln.weight.copy_(torch.from_numpy(g.copy()))
+    ln.bias.copy_(torch.from_numpy(b.copy()))
+
+
 def load_exported(net, manifest_path):
     with open(manifest_path) as f:
         manifest = json.load(f)
     params = np.fromfile(os.path.join(os.path.dirname(manifest_path),
                                       manifest["weightsFile"]), dtype="<f4")
     by_name = {l["name"]: l for l in manifest["layers"]}
-    modules = [(f"fc{i + 1}", layer) for i, layer in enumerate(net.trunk)]
-    modules += [
-        ("policy", net.policy),
-        ("marginal", net.marginal),
-        ("value", net.value),
-        ("margin", net.margin),
-    ]
     with torch.no_grad():
-        for name, layer in modules:
+        if isinstance(net, ResNet):
+            fc1 = by_name["fc1"]
+            _copy_linear(params, fc1["offsetW"], fc1["offsetB"], fc1["in"], fc1["out"], net.fc1)
+            ln1 = by_name["ln1"]
+            _copy_ln(params, ln1["offsetW"], ln1["offsetB"], ln1["out"], net.ln1)
+            for i, block in enumerate(net.blocks):
+                spec = by_name[f"res{i + 1}"]
+                d = spec["out"]
+                _copy_linear(params, spec["offsetW"], spec["offsetB"], d, d, block.fc1)
+                _copy_ln(params, spec["offsetLN1W"], spec["offsetLN1B"], d, block.ln1)
+                _copy_linear(params, spec["offsetW2"], spec["offsetB2"], d, d, block.fc2)
+                _copy_ln(params, spec["offsetLN2W"], spec["offsetLN2B"], d, block.ln2)
+        else:
+            for i, layer in enumerate(net.trunk):
+                name = f"fc{i + 1}"
+                if name not in by_name:
+                    continue
+                spec = by_name[name]
+                if (spec["out"], spec["in"]) != tuple(layer.weight.shape):
+                    raise ValueError(f"{manifest_path}: layer {name} has another shape")
+                _copy_linear(params, spec["offsetW"], spec["offsetB"], spec["in"], spec["out"], layer)
+        for name, head in [
+            ("policy", net.policy),
+            ("marginal", net.marginal),
+            ("value", net.value),
+            ("margin", net.margin),
+        ]:
             if name not in by_name:
                 continue
             spec = by_name[name]
-            if (spec["out"], spec["in"]) != tuple(layer.weight.shape):
+            if (spec["out"], spec["in"]) != tuple(head.weight.shape):
                 raise ValueError(f"{manifest_path}: layer {name} has another shape")
-            w = params[spec["offsetW"] : spec["offsetW"] + spec["in"] * spec["out"]]
-            b = params[spec["offsetB"] : spec["offsetB"] + spec["out"]]
-            layer.weight.copy_(torch.from_numpy(w.reshape(spec["out"], spec["in"]).copy()))
-            layer.bias.copy_(torch.from_numpy(b.copy()))
+            _copy_linear(params, spec["offsetW"], spec["offsetB"], spec["in"], spec["out"], head)
     return manifest
 
 
@@ -485,7 +627,8 @@ def train(args):
     files, num_games = select_files(args.data, args.window)
     if not files:
         sys.exit(f"No self-play files under {args.data}")
-    with open(find_encoding(files[0], args.data)) as f:
+    enc_path = args.encoding or find_encoding(files[0], args.data)
+    with open(enc_path) as f:
         encoding = json.load(f)
     start = time.time()
     data = Dataset(files, encoding)
@@ -494,11 +637,7 @@ def train(args):
           f"({time.time() - start:.1f}s); {any_pol.mean() * 100:.0f}% with a policy target "
           f"({data.has_policy.mean() * 100:.0f}% primary, {(data.has_marginal != 0).mean() * 100:.0f}% marginal)")
 
-    hidden = tuple(int(h) for h in args.hidden.split(","))
-    if args.init:
-        hidden = hidden_sizes_of(args.init)
-    net = Net(encoding["stateDim"], len(encoding["keys"]),
-              len(encoding["marginalKeys"]), hidden).to(device)
+    net = build_net(args, encoding).to(device)
     if args.init:
         load_exported(net, args.init)
         print(f"Initialized from {args.init}")
@@ -516,7 +655,7 @@ def train(args):
     stats = []
     S = data.num_msizes
     if args.overfit:
-        batch = data.batch(train_idx, device, args.q_weight)
+        batch = data.batch(train_idx, device, args.q_weight, args.margin_blend)
         for steps in range(1, args.steps + 1):
             total, pl, mpl, vl, ml, _, _, _, _ = losses(net, batch, args.margin_weight, S)
             opt.zero_grad()
@@ -531,7 +670,10 @@ def train(args):
                 if len(b) < args.batch // 4 and s > 0:
                     break
                 total, pl, mpl, vl, ml, _, _, _, _ = losses(
-                    net, data.batch(b, device, args.q_weight), args.margin_weight, S
+                    net,
+                    data.batch(b, device, args.q_weight, args.margin_blend),
+                    args.margin_weight,
+                    S,
                 )
                 opt.zero_grad()
                 total.backward()
@@ -584,9 +726,8 @@ def train(args):
 
 def random_init(args, encoding):
     torch.manual_seed(args.seed)
-    hidden = tuple(int(h) for h in args.hidden.split(","))
-    net = Net(encoding["stateDim"], len(encoding["keys"]),
-              len(encoding["marginalKeys"]), hidden)
+    args_no_init = argparse.Namespace(**{**vars(args), "init": None})
+    net = build_net(args_no_init, encoding)
     rng = np.random.default_rng(args.seed)
     # Sparse non-negative counts like real positions, plus a dense row.
     raw = rng.integers(0, 4, size=(8, encoding["stateDim"])) * (rng.random((8, encoding["stateDim"])) < 0.1)
@@ -594,7 +735,7 @@ def random_init(args, encoding):
     inputs = raw.astype(np.float32) / np.asarray(encoding["scales"], dtype=np.float32)
     export_model(net, encoding, args.out,
                  {"createdAt": time.strftime("%Y-%m-%dT%H:%M:%S"), "randomInit": True,
-                  "tag": args.tag}, inputs)
+                  "arch": args.arch, "tag": args.tag}, inputs)
     print(f"Exported an untrained network to {args.out}/model.json")
 
 
@@ -605,14 +746,20 @@ def main():
     p.add_argument("--window", type=int, default=3000, help="newest games to train on (0: all)")
     p.add_argument("--out", default="weights/az/model")
     p.add_argument("--init", help="model.json to start from (keeps its layer sizes)")
+    p.add_argument("--arch", choices=["mlp", "resnet"], default="resnet",
+                   help="network architecture when starting from scratch")
+    p.add_argument("--width", type=int, default=256, help="residual trunk width")
+    p.add_argument("--blocks", type=int, default=2, help="number of residual blocks")
     p.add_argument("--hidden", default="256,128")
     p.add_argument("--epochs", type=int, default=1)
     p.add_argument("--batch", type=int, default=1024)
     p.add_argument("--lr", type=float, default=1e-3)
     p.add_argument("--wd", type=float, default=1e-4)
     p.add_argument("--margin-weight", type=float, default=0.5)
+    p.add_argument("--margin-blend", type=float, default=0.0,
+                   help="blend z with tanh(margin/12) before q-weight mixing")
     p.add_argument("--q-weight", type=float, default=0.0,
-                   help="value target = (1-q) z + q * root search value")
+                   help="value target = (1-q) z_shaped + q * root search value")
     p.add_argument("--holdout", type=float, default=0.05)
     p.add_argument("--seed", type=int, default=1)
     p.add_argument("--device", default="cpu")
@@ -638,6 +785,9 @@ def main():
             args.out = args.export_fixture
             if args.hidden == "256,128":
                 args.hidden = "16,8"
+            if args.width == 256:
+                args.width = 16
+                args.blocks = 1
         random_init(args, encoding)
         return
     if not args.data:

@@ -4,8 +4,9 @@ import { GameState } from "../model/gameState";
 import { GameInput } from "../model/types";
 import { Rng, random, withRng } from "../model/random";
 import { Bot } from "./bot";
-import { determinize } from "./determinize";
+import { determinize, inferKnownOpponentCards } from "./determinize";
 import { encodeStateRaw } from "./encodeState";
+import { runIsMcts } from "./ismcts";
 import { Evaluator, MctsNode, runMcts, sampleIndex, visitPolicy } from "./mcts";
 import { EverdellSearchGame, SEARCH_MAX_PER_INPUT } from "./everdellGame";
 
@@ -17,22 +18,28 @@ export type MctsBotOptions = {
   name?: string;
   rng?: Rng;
   evaluator: Evaluator<GameState, GameInput>;
-  // Per determinization.
+  // Per determinization (or total when ismcts=true and determinizations=1).
   simulations?: number;
   determinizations?: number;
   cPuct?: number;
   fpuValue?: "parent" | "zero";
   fpuReduction?: number;
   reuseTree?: boolean;
+  gumbel?: boolean;
+  ismcts?: boolean;
   maxPerInput?: number;
 };
 
 export type SearchOverrides = {
   simulations?: number;
   determinizations?: number;
-  // Root exploration noise (self-play only).
+  // Root exploration noise (PUCT self-play).
   dirichletAlpha?: number;
   dirichletEpsilon?: number;
+  // Gumbel AlphaZero overrides.
+  gumbel?: boolean;
+  gumbelSample?: boolean;
+  ismcts?: boolean;
 };
 
 export type MctsSearch = {
@@ -41,6 +48,11 @@ export type MctsSearch = {
   keys: (string | null)[];
   // Summed over determinizations (including reused subtree visits when active).
   visits: number[];
+  // Analytical improved policy (Gumbel completedQ), averaged across searches.
+  improvedPolicy: number[];
+  // Action index selected by Gumbel Sequential Halving (when gumbel is active).
+  selectedIdx: number;
+  gumbel: boolean;
   // Number of determinizations that reused a matching child subtree from the prior decision.
   reusedTrees?: number;
   // Mean value of each move for the player to move (null: never visited).
@@ -73,6 +85,8 @@ export class MctsBot implements Bot {
   private readonly fpuValue: "parent" | "zero";
   private readonly fpuReduction: number;
   private readonly reuseTree: boolean;
+  private readonly gumbel: boolean;
+  private readonly ismcts: boolean;
   private readonly maxPerInput: number;
   private prevRoots: MctsNode<GameState, GameInput>[] = [];
 
@@ -86,6 +100,8 @@ export class MctsBot implements Bot {
     fpuValue = "parent",
     fpuReduction = DEFAULT_FPU_REDUCTION,
     reuseTree = true,
+    gumbel = false,
+    ismcts = false,
     maxPerInput = SEARCH_MAX_PER_INPUT,
   }: MctsBotOptions) {
     this.name = name;
@@ -97,6 +113,8 @@ export class MctsBot implements Bot {
     this.fpuValue = fpuValue;
     this.fpuReduction = fpuReduction;
     this.reuseTree = reuseTree;
+    this.gumbel = gumbel;
+    this.ismcts = ismcts;
     this.maxPerInput = maxPerInput;
   }
 
@@ -163,20 +181,87 @@ export class MctsBot implements Bot {
       determinizations = this.determinizations,
       dirichletAlpha,
       dirichletEpsilon,
+      gumbel = this.gumbel,
+      gumbelSample = false,
+      ismcts = this.ismcts,
     } = overrides;
     const me = gameState.activePlayerId;
     const visits = legalMoves.map(() => 0);
     const valueSums = legalMoves.map(() => 0);
+    const improvedPolicy = legalMoves.map(() => 0);
     const rootValue = gameState.players.map(() => 0);
     let keys: (string | null)[] = legalMoves.map(() => null);
     let player = gameState.players.findIndex((p) => p.playerId === me);
+    let selectedIdx = 0;
+    let reusedTrees = 0;
+
+    // Infer publicly known opponent cards once per search from the game log.
+    const beliefs = inferKnownOpponentCards(gameState, me);
+
+    if (ismcts) {
+      const totalSims = simulations * Math.max(1, determinizations);
+      withRng(this.rng, () => {
+        const result = runIsMcts(
+          gameState,
+          () => determinize(gameState, me, this.rng, beliefs),
+          (s) =>
+            new EverdellSearchGame(s, {
+              rng: this.rng,
+              maxPerInput: this.maxPerInput,
+            }),
+          this.evaluator,
+          {
+            viewerPlayerId: me,
+            simulations: totalSims,
+            cPuct: this.cPuct,
+            fpuValue: this.fpuValue,
+            fpuReduction: this.fpuReduction,
+            rootDirichletAlpha: dirichletAlpha,
+            rootDirichletEpsilon: dirichletEpsilon,
+            gumbel,
+            gumbelSample,
+            rng: this.rng,
+            rootActions: legalMoves,
+          }
+        );
+        keys = result.keys;
+        player = result.player;
+        selectedIdx = result.selectedIdx;
+        result.visits.forEach((n, i) => {
+          visits[i] = n;
+          const value = result.childValues[i];
+          if (value) {
+            valueSums[i] = value[player] * n;
+          }
+        });
+        result.improvedPolicy.forEach((p, i) => {
+          improvedPolicy[i] = p;
+        });
+        result.rootValue.forEach((v, seat) => {
+          rootValue[seat] = v;
+        });
+      });
+      this.prevRoots = [];
+      return {
+        moves: legalMoves,
+        keys,
+        visits,
+        improvedPolicy,
+        selectedIdx,
+        gumbel,
+        reusedTrees: 0,
+        moveValues: visits.map((n, i) => (n > 0 ? valueSums[i] / n : null)),
+        rootValue,
+        player,
+      };
+    }
+
     const targetObs =
       this.reuseTree && this.prevRoots.length > 0 && player >= 0
         ? encodeStateRaw(gameState, player)
         : null;
     const legalJson = targetObs ? legalMoves.map((m) => JSON.stringify(m)) : [];
     const nextRoots: MctsNode<GameState, GameInput>[] = [];
-    let reusedTrees = 0;
 
     // Engine randomness during the search (eg. reshuffling the discard pile)
     // must come from the bot, not from the game being played.
@@ -196,7 +281,7 @@ export class MctsBot implements Bot {
         }
         const root = reused
           ? reused.state
-          : determinize(gameState, me, this.rng);
+          : determinize(gameState, me, this.rng, beliefs);
         const game = new EverdellSearchGame(root, {
           rng: this.rng,
           maxPerInput: this.maxPerInput,
@@ -206,6 +291,8 @@ export class MctsBot implements Bot {
           cPuct: this.cPuct,
           fpuValue: this.fpuValue,
           fpuReduction: this.fpuReduction,
+          gumbel,
+          gumbelSample,
           rootDirichletAlpha: dirichletAlpha,
           rootDirichletEpsilon: dirichletEpsilon,
           rng: this.rng,
@@ -215,12 +302,16 @@ export class MctsBot implements Bot {
         nextRoots.push(result.rootNode);
         keys = result.keys;
         player = result.player;
+        selectedIdx = result.selectedIdx;
         result.visits.forEach((n, i) => {
           visits[i] += n;
           const value = result.childValues[i];
           if (value) {
             valueSums[i] += value[player] * n;
           }
+        });
+        result.improvedPolicy.forEach((p, i) => {
+          improvedPolicy[i] += p / determinizations;
         });
         result.rootValue.forEach((v, seat) => {
           rootValue[seat] += v / determinizations;
@@ -229,10 +320,23 @@ export class MctsBot implements Bot {
     });
     this.prevRoots = this.reuseTree ? nextRoots : [];
 
+    if (gumbel && determinizations > 1 && improvedPolicy.length > 0) {
+      let bestP = -Infinity;
+      improvedPolicy.forEach((p, i) => {
+        if (p > bestP) {
+          bestP = p;
+          selectedIdx = i;
+        }
+      });
+    }
+
     return {
       moves: legalMoves,
       keys,
       visits,
+      improvedPolicy,
+      selectedIdx,
+      gumbel,
       reusedTrees,
       moveValues: visits.map((n, i) => (n > 0 ? valueSums[i] / n : null)),
       rootValue,
@@ -242,14 +346,22 @@ export class MctsBot implements Bot {
 }
 
 /**
- * Index of the move to play: temperature 0 = most visited (ties broken by
- * value, then at random), otherwise sampled from N^(1/temperature).
+ * Index of the move to play: when Gumbel Sequential Halving ran, uses its
+ * selected winner; otherwise temperature 0 = most visited (ties broken by
+ * value, then at random), temperature > 0 = sampled from N^(1/temperature).
  */
 export function pickMove(
   search: MctsSearch,
   temperature: number,
   rng: Rng
 ): number {
+  if (
+    search.gumbel &&
+    search.selectedIdx >= 0 &&
+    search.selectedIdx < search.moves.length
+  ) {
+    return search.selectedIdx;
+  }
   const { visits, moveValues } = search;
   if (temperature > 0) {
     return sampleIndex(visitPolicy(visits, temperature), rng);

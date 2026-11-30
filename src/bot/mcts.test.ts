@@ -4,10 +4,13 @@ import {
   Evaluator,
   MctsOptions,
   SearchGame,
+  completedQValues,
+  gumbelImprovedPolicy,
   normalizePriors,
   runMcts,
   sampleDirichlet,
   sampleGamma,
+  sampleGumbel,
   sampleIndex,
   visitPolicy,
 } from "./mcts";
@@ -403,6 +406,75 @@ describe("mcts", () => {
         reuseRoot: child,
       });
       expect(cont.rootNode.N).to.be(prevN + 20);
+    });
+
+    it("Gumbel Sequential Halving finds immediate wins at low budgets and builds valid improvedPolicy", () => {
+      const game = new TicTacToe();
+      const s = board("XX. OO. ...", 0);
+      const res = runMcts(game, uniform, s, {
+        simulations: 16,
+        cPuct: 1.5,
+        gumbel: true,
+        gumbelSample: false,
+        rng: createSeededRng(11),
+      });
+      expect(res.actions[res.selectedIdx]).to.be(2);
+      expect(res.visits.reduce((a, b) => a + b, 0)).to.be(16);
+      const sum = res.improvedPolicy.reduce((a, b) => a + b, 0);
+      expect(Math.abs(sum - 1) < 1e-6).to.be(true);
+      // Winning move must get the highest improved policy probability.
+      const winIdx = res.actions.indexOf(2);
+      res.improvedPolicy.forEach((p, idx) => {
+        if (idx !== winIdx) {
+          expect(res.improvedPolicy[winIdx] > p).to.be(true);
+        }
+      });
+
+      const qHat = completedQValues(res.rootNode);
+      expect(qHat[winIdx]).to.be(1);
+      // Unvisited actions receive a finite v_mix estimate rather than 0 or NaN.
+      qHat.forEach((q) => expect(Number.isFinite(q)).to.be(true));
+
+      // sampleGumbel has mean near Euler-Mascheroni (~0.5772).
+      const gRng = createSeededRng(23);
+      let gSum = 0;
+      for (let i = 0; i < 3000; i++) {
+        gSum += sampleGumbel(gRng);
+      }
+      expect(Math.abs(gSum / 3000 - 0.5772) < 0.06).to.be(true);
+    });
+
+    it("gumbelImprovedPolicy does not penalize actions sharing a collapsed key", () => {
+      const game = new TicTacToe();
+      // Give actions 0 and 1 the same actionKey ("DUP") and action 2 its own ("SOLO"),
+      // with equal key mass 0.5 for DUP (split 0.25 + 0.25) vs 0.5 for SOLO.
+      const collapsedGame: SearchGame<Board, number> = {
+        ...game,
+        numPlayers: 2,
+        playerToMove: (st) => game.playerToMove(st),
+        isTerminal: (st) => game.isTerminal(st),
+        terminalValues: (st) => game.terminalValues(st),
+        legalActions: () => [0, 1, 2],
+        apply: (st, a) => game.apply(st, a),
+        actionKey: (_st, a) => (a < 2 ? "DUP" : "SOLO"),
+      };
+      const evalEqualKey: Evaluator<Board, number> = {
+        evaluate: () => ({
+          priors: [0.25, 0.25, 0.5],
+          values: [0, 0],
+        }),
+      };
+      const s = board("... ... ...", 0);
+      const res = runMcts(collapsedGame, evalEqualKey, s, {
+        simulations: 0,
+        cPuct: 1.5,
+        gumbel: true,
+        rng: createSeededRng(3),
+      });
+      const { policy: imp } = gumbelImprovedPolicy(res.rootNode);
+      // With identical Q-values and identical key mass (0.5 vs 0.5), DUP's two
+      // variants split their key mass so DUP total equals SOLO.
+      expect(Math.abs(imp[0] + imp[1] - imp[2]) < 1e-6).to.be(true);
     });
   });
 });

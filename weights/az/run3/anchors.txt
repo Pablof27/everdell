@@ -1,0 +1,3 @@
+GREEDY:weights/run4/greedy-evolved.json
+GREEDY:weights/run6/greedy-evolved.json
+AZ:weights/az/run2/gen-004:sims=180

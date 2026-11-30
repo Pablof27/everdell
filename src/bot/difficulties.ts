@@ -7,7 +7,7 @@ export type BotDifficulty = {
   weightsFile?: string;
   // AZ: model directory under weights/.
   modelFile?: string;
-} & Pick<BotConfig, "simulations" | "determinizations">;
+} & Pick<BotConfig, "simulations" | "determinizations" | "gumbel" | "ismcts">;
 
 // The bot behind each difficulty of the game builder, easiest first. Point a
 // difficulty at a newly trained bot here; games already created keep theirs.
@@ -23,12 +23,14 @@ export const BOT_DIFFICULTIES: BotDifficulty[] = [
     botType: "GREEDY",
     weightsFile: "run6/greedy-evolved.json",
   },
-  // AlphaZero-style search with fast structural cloning (~0.3 s per move).
+  // Gumbel AlphaZero + Single-Observer IS-MCTS over a Residual LayerNorm net (~0.35 s per move).
   {
     name: "Expert",
     botType: "AZ",
     modelFile: "az/expert",
-    simulations: 600,
-    determinizations: 3,
+    simulations: 200,
+    determinizations: 4,
+    gumbel: true,
+    ismcts: true,
   },
 ];

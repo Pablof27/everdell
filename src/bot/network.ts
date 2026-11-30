@@ -20,11 +20,20 @@ export const MODEL_FORMAT = "everdell-az-mlp";
 
 export type LayerSpec = {
   name: string;
+  type?: "linear" | "layernorm" | "resblock";
   in: number;
   out: number;
   offsetW: number;
   offsetB: number;
-  activation: "relu" | "tanh" | "linear";
+  // Used by `resblock` (FC1 -> LN1 -> act -> FC2 -> LN2 -> +x -> act).
+  offsetLN1W?: number;
+  offsetLN1B?: number;
+  offsetW2?: number;
+  offsetB2?: number;
+  offsetLN2W?: number;
+  offsetLN2B?: number;
+  eps?: number;
+  activation: "relu" | "silu" | "tanh" | "linear";
 };
 
 export type ModelManifest = {
@@ -74,6 +83,8 @@ export class AzModel {
   private readonly firstT: Float32Array;
   private readonly invScales: Float32Array;
   private readonly hidden: Float32Array[];
+  private readonly scratchA: Float32Array[];
+  private readonly scratchB: Float32Array[];
 
   constructor(manifest: ModelManifest, params: Float32Array) {
     if (manifest.format !== MODEL_FORMAT || manifest.version !== 1) {
@@ -146,15 +157,48 @@ export class AzModel {
       }
     });
     manifest.layers.forEach((l) => {
-      if (
+      const kind = l.type ?? "linear";
+      if (kind === "layernorm") {
+        if (
+          l.in !== l.out ||
+          l.offsetW + l.out > params.length ||
+          l.offsetB + l.out > params.length
+        ) {
+          throw new Error(`LayerNorm ${l.name} is out of the parameter range`);
+        }
+      } else if (kind === "resblock") {
+        const d = l.out;
+        if (
+          l.in !== d ||
+          l.offsetW + d * d > params.length ||
+          l.offsetB + d > params.length ||
+          l.offsetLN1W === undefined ||
+          l.offsetLN1B === undefined ||
+          l.offsetW2 === undefined ||
+          l.offsetB2 === undefined ||
+          l.offsetLN2W === undefined ||
+          l.offsetLN2B === undefined ||
+          l.offsetLN1W + d > params.length ||
+          l.offsetLN1B + d > params.length ||
+          l.offsetW2 + d * d > params.length ||
+          l.offsetB2 + d > params.length ||
+          l.offsetLN2W + d > params.length ||
+          l.offsetLN2B + d > params.length
+        ) {
+          throw new Error(`ResBlock ${l.name} is out of the parameter range`);
+        }
+      } else if (
         l.offsetW + l.in * l.out > params.length ||
         l.offsetB + l.out > params.length
       ) {
         throw new Error(`Layer ${l.name} is out of the parameter range`);
       }
     });
-    if (this.trunk.length === 0) {
-      throw new Error("The model has no hidden layer");
+    if (
+      this.trunk.length === 0 ||
+      (this.trunk[0].type ?? "linear") !== "linear"
+    ) {
+      throw new Error("The model must start with a linear stem layer");
     }
 
     this.manifest = manifest;
@@ -171,6 +215,8 @@ export class AzModel {
     }
     this.invScales = Float32Array.from(manifest.scales, (s) => 1 / s);
     this.hidden = this.trunk.map((l) => new Float32Array(l.out));
+    this.scratchA = this.trunk.map((l) => new Float32Array(l.out));
+    this.scratchB = this.trunk.map((l) => new Float32Array(l.out));
   }
 
   get hasMarginalHead(): boolean {
@@ -180,9 +226,9 @@ export class AzModel {
   // Dense forward pass of a scaled input, every logit (for tests and tools).
   forward(x: Float32Array): ForwardOutput {
     let h = x;
-    this.trunk.forEach((layer) => {
+    this.trunk.forEach((layer, idx) => {
       const out = new Float32Array(layer.out);
-      this.linear(layer, h, out);
+      this.applyTrunkLayer(layer, idx, h, out);
       h = out;
     });
     const logits = new Float32Array(this.policy.out);
@@ -222,7 +268,7 @@ export class AzModel {
     }
     activate(first.activation, h);
     for (let l = 1; l < this.trunk.length; l++) {
-      this.linear(this.trunk[l], h, this.hidden[l]);
+      this.applyTrunkLayer(this.trunk[l], l, h, this.hidden[l]);
       h = this.hidden[l];
     }
     const policy = this.policy;
@@ -272,16 +318,103 @@ export class AzModel {
     };
   }
 
-  private linear(layer: LayerSpec, x: Float32Array, out: Float32Array): void {
-    const p = this.params;
-    for (let j = 0; j < layer.out; j++) {
-      let s = p[layer.offsetB + j];
-      const row = layer.offsetW + j * layer.in;
-      for (let i = 0; i < layer.in; i++) {
-        s += p[row + i] * x[i];
+  private applyTrunkLayer(
+    layer: LayerSpec,
+    idx: number,
+    x: Float32Array,
+    out: Float32Array
+  ): void {
+    const kind = layer.type ?? "linear";
+    if (kind === "layernorm") {
+      this.layerNorm(x, out, layer.offsetW, layer.offsetB, layer.eps ?? 1e-5);
+      activate(layer.activation, out);
+    } else if (kind === "resblock") {
+      const d = layer.out;
+      const buf1 = this.scratchA[idx];
+      const buf2 = this.scratchB[idx];
+      this.linearRaw(d, d, layer.offsetW, layer.offsetB, x, buf1);
+      this.layerNorm(
+        buf1,
+        buf1,
+        layer.offsetLN1W!,
+        layer.offsetLN1B!,
+        layer.eps ?? 1e-5
+      );
+      activate(layer.activation, buf1);
+      this.linearRaw(d, d, layer.offsetW2!, layer.offsetB2!, buf1, buf2);
+      this.layerNorm(
+        buf2,
+        buf2,
+        layer.offsetLN2W!,
+        layer.offsetLN2B!,
+        layer.eps ?? 1e-5
+      );
+      for (let i = 0; i < d; i++) {
+        out[i] = x[i] + buf2[i];
       }
-      out[j] = s;
+      activate(layer.activation, out);
+    } else {
+      this.linear(layer, x, out);
     }
+  }
+
+  private linearRaw(
+    inDim: number,
+    outDim: number,
+    offsetW: number,
+    offsetB: number,
+    x: Float32Array,
+    out: Float32Array
+  ): void {
+    const p = this.params;
+    const limit = inDim - 3;
+    for (let j = 0; j < outDim; j++) {
+      let s0 = p[offsetB + j];
+      let s1 = 0;
+      let s2 = 0;
+      let s3 = 0;
+      const row = offsetW + j * inDim;
+      let i = 0;
+      for (; i < limit; i += 4) {
+        s0 += p[row + i] * x[i];
+        s1 += p[row + i + 1] * x[i + 1];
+        s2 += p[row + i + 2] * x[i + 2];
+        s3 += p[row + i + 3] * x[i + 3];
+      }
+      for (; i < inDim; i++) {
+        s0 += p[row + i] * x[i];
+      }
+      out[j] = s0 + s1 + s2 + s3;
+    }
+  }
+
+  private layerNorm(
+    x: Float32Array,
+    out: Float32Array,
+    offsetGamma: number,
+    offsetBeta: number,
+    eps: number
+  ): void {
+    const p = this.params;
+    const n = x.length;
+    let mean = 0;
+    for (let i = 0; i < n; i++) {
+      mean += x[i];
+    }
+    mean /= n;
+    let varSum = 0;
+    for (let i = 0; i < n; i++) {
+      const d = x[i] - mean;
+      varSum += d * d;
+    }
+    const invStd = 1 / Math.sqrt(varSum / n + eps);
+    for (let i = 0; i < n; i++) {
+      out[i] = (x[i] - mean) * invStd * p[offsetGamma + i] + p[offsetBeta + i];
+    }
+  }
+
+  private linear(layer: LayerSpec, x: Float32Array, out: Float32Array): void {
+    this.linearRaw(layer.in, layer.out, layer.offsetW, layer.offsetB, x, out);
     activate(layer.activation, out);
   }
 }
@@ -292,6 +425,11 @@ function activate(activation: LayerSpec["activation"], v: Float32Array): void {
       if (v[i] < 0) {
         v[i] = 0;
       }
+    }
+  } else if (activation === "silu") {
+    for (let i = 0; i < v.length; i++) {
+      const x = v[i];
+      v[i] = x / (1 + Math.exp(-x));
     }
   } else if (activation === "tanh") {
     for (let i = 0; i < v.length; i++) {

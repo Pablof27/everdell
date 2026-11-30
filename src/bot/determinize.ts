@@ -1,34 +1,162 @@
 import { GameState } from "../model/gameState";
+import { CardName, GameLogEntry, TextPart } from "../model/types";
 import { Rng, random, shuffle } from "../model/random";
+
+export type OpponentBeliefs = ReadonlyMap<string, readonly CardName[]>;
+
+/**
+ * Infers cards that opponents are publicly known to hold from the visible game
+ * log (eg. cards drawn face-up from the Meadow during Prepare for Season,
+ * Undertaker, Lamplighter, or Observatory), conservatively clearing unknown
+ * discards/transfers so we never falsely pin a card an opponent may have shed.
+ */
+export function inferKnownOpponentCards(
+  gameState: GameState,
+  viewerPlayerId: string
+): OpponentBeliefs {
+  const logs: GameLogEntry[] = gameState.getGameLog();
+  const result = new Map<string, CardName[]>();
+  if (!logs || logs.length === 0) {
+    return result;
+  }
+  const oppIdByName = new Map<string, string>();
+  gameState.players.forEach((p) => {
+    if (p.playerId !== viewerPlayerId) {
+      oppIdByName.set(p.name, p.playerId);
+      result.set(p.playerId, []);
+    }
+  });
+  if (oppIdByName.size === 0) {
+    return result;
+  }
+
+  for (const { entry } of logs) {
+    const playersInEntry: string[] = [];
+    const cardsInEntry: CardName[] = [];
+    let textJoined = "";
+    entry.forEach((part: TextPart) => {
+      if (part.type === "player") {
+        playersInEntry.push(part.name);
+        textJoined += `<P:${part.name}>`;
+      } else if (part.type === "entity" && part.entityType === "card") {
+        cardsInEntry.push(part.card);
+        textJoined += `<C:${part.card}>`;
+      } else if (
+        part.type === "text" ||
+        part.type === "em" ||
+        part.type === "i"
+      ) {
+        textJoined += part.text;
+      }
+    });
+    if (playersInEntry.length === 0) {
+      continue;
+    }
+    const actorName = playersInEntry[0];
+    const oppId = oppIdByName.get(actorName);
+    if (!oppId) {
+      continue;
+    }
+    const known = result.get(oppId)!;
+
+    // 1. Public face-up draws from the Meadow into hand (not "played ... from the Meadow"
+    //    and not "to play from the Meadow" or "discarded ... from the Meadow").
+    const isMeadowToHand =
+      (textJoined.includes(" selected ") || textJoined.includes(" drew ")) &&
+      textJoined.includes(" from the Meadow.") &&
+      !textJoined.includes("to play from the Meadow") &&
+      !textJoined.includes("discarded ");
+    if (isMeadowToHand && cardsInEntry.length > 0) {
+      cardsInEntry.forEach((c) => known.push(c));
+      continue;
+    }
+
+    // 2. Playing a card from hand removes one copy of that card if tracked
+    //    (base game logs "<P> played <C>." while Newleaf logs "... from their hand").
+    if (
+      textJoined.includes(" played ") &&
+      !textJoined.includes(" from the Meadow") &&
+      !textJoined.includes(" from the Station") &&
+      !textJoined.includes(" (reserved)")
+    ) {
+      if (cardsInEntry.length > 0) {
+        const played = cardsInEntry[0];
+        const idx = known.indexOf(played);
+        if (idx !== -1) {
+          known.splice(idx, 1);
+        }
+      }
+      continue;
+    }
+
+    // 3. Explicit named discard from hand removes those cards; unnamed discard or
+    //    handing cards to another player conservatively clears tracked cards.
+    if (textJoined.includes(" discarded ") || textJoined.includes(" gave ")) {
+      if (cardsInEntry.length > 0 && textJoined.includes("from their hand")) {
+        cardsInEntry.forEach((c) => {
+          const idx = known.indexOf(c);
+          if (idx !== -1) {
+            known.splice(idx, 1);
+          }
+        });
+      } else {
+        known.length = 0;
+      }
+    }
+  }
+
+  return result;
+}
 
 /**
  * Returns a copy of `gameState` where everything `viewerPlayerId` cannot see
- * is re-sampled: opponents' hands and the deck are pooled and re-dealt
- * (preserving hand sizes), likewise opponents' adornments (Pearlbrook).
- * Public information is untouched.
- *
- * Bots running on the server hold the full private state, so they must
- * search on determinized copies rather than the real state.
- *
- * Not yet hidden: the order of the Newleaf visitor / train car tile stacks,
- * and cards the viewer could infer (eg. ones they handed to an opponent).
+ * is re-sampled: opponents' unknown hand slots and the deck are pooled and
+ * re-dealt (preserving hand sizes and any publicly inferred opponent cards),
+ * likewise opponents' adornments (Pearlbrook) and Newleaf hidden stacks.
  */
 export function determinize(
   gameState: GameState,
   viewerPlayerId: string,
-  rng: Rng = random
+  rng: Rng = random,
+  beliefs?: OpponentBeliefs
 ): GameState {
   const copy = gameState.cloneForSearch();
   const opponents = copy.players.filter((p) => p.playerId !== viewerPlayerId);
+  const resolvedBeliefs =
+    beliefs ?? inferKnownOpponentCards(gameState, viewerPlayerId);
 
   const cardPool = [...copy.deck.getCardsRaw()];
   opponents.forEach((p) => cardPool.push(...p.getCardsInHand()));
+
+  // Pin publicly known opponent cards first (only if still present in the pool).
+  const pinnedByOpp = new Map<string, CardName[]>();
+  opponents.forEach((p) => {
+    const candidates = resolvedBeliefs.get(p.playerId) || [];
+    const pinned: CardName[] = [];
+    for (const c of candidates) {
+      if (pinned.length >= p.numCardsInHand) {
+        break;
+      }
+      const poolIdx = cardPool.indexOf(c);
+      if (poolIdx !== -1) {
+        pinned.push(c);
+        cardPool.splice(poolIdx, 1);
+      }
+    }
+    pinnedByOpp.set(p.playerId, pinned);
+  });
+
   const cards = shuffle(cardPool, rng);
   let idx = 0;
   opponents.forEach((p) => {
-    const n = p.numCardsInHand;
-    p.setCardsInHandForSearch(cards.slice(idx, idx + n));
-    idx += n;
+    const pinned = pinnedByOpp.get(p.playerId) || [];
+    const need = Math.max(0, p.numCardsInHand - pinned.length);
+    const dealt =
+      pinned.length > 0
+        ? shuffle([...pinned, ...cards.slice(idx, idx + need)], rng)
+        : cards.slice(idx, idx + need);
+    p.setCardsInHandForSearch(dealt);
+    idx += need;
   });
   copy.deck.setCardsRaw(cards.slice(idx));
 
@@ -45,6 +173,13 @@ export function determinize(
       adornmentIdx += n;
     });
     copy.adornmentsPile.setCardsRaw(adornments.slice(adornmentIdx));
+  }
+
+  if (copy.trainCarTileStack) {
+    copy.trainCarTileStack.shuffleRest(rng);
+  }
+  if (copy.visitorStack) {
+    copy.visitorStack.shuffleRest(rng);
   }
 
   return copy;

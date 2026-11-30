@@ -72,16 +72,18 @@ export interface SelfPlayer {
 export type MctsSelfPlayOptions = {
   simulations: number;
   determinizations?: number;
-  // Root noise; 0 disables it.
+  // Root noise; 0 disables it (ignored when gumbel=true).
   dirichletAlpha?: number;
   dirichletEpsilon?: number;
-  // Moves sampled with temperature 1 for the first decisions of the game,
-  // then the most visited move.
+  // Moves sampled with temperature 1 (or Gumbel noise) for the first decisions
+  // of the game, then greedy.
   temperatureDecisions?: number;
   // Playout cap randomization: only this fraction of the decisions gets a
   // full search (and a policy target), the others `fastSimulations`.
   fullSearchProb?: number;
   fastSimulations?: number;
+  gumbel?: boolean;
+  ismcts?: boolean;
 };
 
 export class MctsSelfPlayer implements SelfPlayer {
@@ -99,6 +101,8 @@ export class MctsSelfPlayer implements SelfPlayer {
       temperatureDecisions: 30,
       fullSearchProb: 1,
       fastSimulations: Math.max(1, Math.round(opts.simulations / 4)),
+      gumbel: false,
+      ismcts: false,
       ...opts,
     };
   }
@@ -110,18 +114,30 @@ export class MctsSelfPlayer implements SelfPlayer {
   ): Decision {
     const o = this.opts;
     const full = o.fullSearchProb >= 1 || this.rng() < o.fullSearchProb;
+    const temperature = decisionIdx < o.temperatureDecisions ? 1 : 0;
     const search = this.bot.search(gameState, legalMoves, {
       simulations: full ? o.simulations : o.fastSimulations,
       determinizations: o.determinizations,
       dirichletAlpha:
-        full && o.dirichletAlpha > 0 ? o.dirichletAlpha : undefined,
+        !o.gumbel && full && o.dirichletAlpha > 0
+          ? o.dirichletAlpha
+          : undefined,
       dirichletEpsilon: o.dirichletEpsilon,
+      gumbel: o.gumbel,
+      gumbelSample: o.gumbel && temperature > 0,
+      ismcts: o.ismcts,
     });
-    const temperature = decisionIdx < o.temperatureDecisions ? 1 : 0;
     const total = search.visits.reduce((a, b) => a + b, 0);
+    const policy = !full
+      ? null
+      : o.gumbel && search.improvedPolicy.length === legalMoves.length
+      ? search.improvedPolicy
+      : total > 0
+      ? search.visits.map((n) => n / total)
+      : null;
     return {
       moveIdx: pickMove(search, temperature, this.rng),
-      policy: full && total > 0 ? search.visits.map((n) => n / total) : null,
+      policy,
       rootValue: search.rootValue[search.player],
     };
   }

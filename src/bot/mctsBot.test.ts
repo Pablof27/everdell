@@ -270,4 +270,50 @@ describe("MCTS on Everdell", () => {
     // Total visits include inherited visits from the reused subtrees (> 60 * 2).
     expect(second.visits.reduce((a, b) => a + b, 0) > 120).to.be(true);
   });
+
+  it("Single-Observer IS-MCTS (with and without Gumbel) shares beliefs across worlds and finds winning moves", () => {
+    const gameState = lastWorkerPosition(0);
+    const legalMoves = new EverdellSearchGame(gameState, {
+      rng: createSeededRng(1),
+    }).legalActions(gameState);
+
+    for (const gumbel of [false, true]) {
+      const bot = new MctsBot({
+        rng: createSeededRng(29),
+        evaluator: new LinearEvaluator(handTunedWeights()),
+        simulations: 48,
+        determinizations: 4,
+        ismcts: true,
+        gumbel,
+      });
+      const search = bot.search(gameState, legalMoves);
+      expect(search.visits.reduce((a, b) => a + b, 0)).to.be(48 * 4);
+      const chosen = bot.chooseMove(gameState, legalMoves);
+      expect(chosen.inputType).to.be(GameInputType.CLAIM_EVENT);
+      if (gumbel) {
+        const sum = search.improvedPolicy.reduce((a, b) => a + b, 0);
+        expect(Math.abs(sum - 1) < 1e-6).to.be(true);
+      }
+    }
+
+    // Also test IS-MCTS across hidden-card Meadow refills on an opening state.
+    const opening = testInitialGameState({ shuffleDeck: true });
+    const openMoves = new EverdellSearchGame(opening, {
+      rng: createSeededRng(2),
+    }).legalActions(opening);
+    const isBot = new MctsBot({
+      rng: createSeededRng(37),
+      evaluator: new LinearEvaluator(handTunedWeights(), {
+        mode: "rootPlayer",
+      }),
+      simulations: 40,
+      determinizations: 4,
+      ismcts: true,
+      gumbel: true,
+    });
+    const chosenOpen = isBot.chooseMove(opening, openMoves);
+    expect(() =>
+      opening.next(cloneDeep(chosenOpen), true, true)
+    ).to.not.throwException();
+  });
 });

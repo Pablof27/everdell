@@ -50,6 +50,14 @@ export type MctsOptions<A = unknown, S = unknown> = {
   fpuValue?: "parent" | "zero";
   // KataGo-style FPU reduction: V_parent - fpuReduction * sqrt(visitedPriorSum).
   fpuReduction?: number;
+  // Gumbel AlphaZero + Sequential Halving at the root (Danihelka et al., 2022).
+  gumbel?: boolean;
+  // Sample Gumbel(0, 1) noise at the root (self-play exploration); false = deterministic g=0.
+  gumbelSample?: boolean;
+  // Max root actions considered by Sequential Halving (m <= K).
+  gumbelMaxActions?: number;
+  gumbelCVisit?: number;
+  gumbelCScale?: number;
   rng: Rng;
   // Actions at the root instead of game.legalActions(root), e.g. the exact
   // moves the caller has to choose from.
@@ -66,6 +74,10 @@ export type MctsResult<A, S = unknown> = {
   visits: number[];
   // Root priors used by the search (after noise).
   priors: number[];
+  // Analytical Gumbel policy improvement target softmax(log pi + sigma(completedQ)).
+  improvedPolicy: number[];
+  // Action index chosen by Sequential Halving (when gumbel=true) or most visited.
+  selectedIdx: number;
   // Mean value vector of each root child (W / N); null when never visited.
   childValues: (number[] | null)[];
   // False for root actions whose `apply` threw.
@@ -122,6 +134,11 @@ export function runMcts<S, A>(
     rootDirichletEpsilon = 0.25,
     fpuValue = "parent",
     fpuReduction = 0,
+    gumbel = false,
+    gumbelSample = false,
+    gumbelMaxActions = 16,
+    gumbelCVisit = 50,
+    gumbelCScale = 0.1,
     rng,
     rootActions,
     reuseRoot,
@@ -222,6 +239,7 @@ export function runMcts<S, A>(
       root.priors = root.rawPriors.slice();
     }
     if (
+      !gumbel &&
       rootDirichletAlpha &&
       rootDirichletAlpha > 0 &&
       root.actions.length > 1
@@ -240,14 +258,19 @@ export function runMcts<S, A>(
     backup([root], root.value);
   }
 
-  for (let sim = 0; sim < simulations && !root.terminal && !root.dead; sim++) {
+  const simulateOnce = (forcedRootIdx?: number): boolean => {
     const path = [root];
     let node = root;
+    let atRoot = forcedRootIdx !== undefined;
     while (node.expanded && !node.dead) {
-      const idx = select(node);
+      const idx = atRoot ? forcedRootIdx! : select(node);
+      atRoot = false;
       if (idx === -1) {
         node.dead = true;
         break;
+      }
+      if (node.invalid[idx]) {
+        return false;
       }
       let child = node.children[idx];
       if (!child) {
@@ -255,6 +278,9 @@ export function runMcts<S, A>(
           child = new MctsNode(game, game.apply(node.state, node.actions[idx]));
         } catch (e) {
           node.invalid[idx] = true;
+          if (node === root && forcedRootIdx !== undefined) {
+            return false;
+          }
           continue;
         }
         node.children[idx] = child;
@@ -272,6 +298,128 @@ export function runMcts<S, A>(
       v = expand(node, game.legalActions(node.state));
     }
     backup(path, v);
+    return true;
+  };
+
+  let gumbelWinner = -1;
+
+  if (!root.terminal && !root.dead && simulations > 0) {
+    if (!gumbel || root.actions.length <= 1) {
+      for (
+        let sim = 0;
+        sim < simulations && !root.terminal && !root.dead;
+        sim++
+      ) {
+        simulateOnce();
+      }
+    } else {
+      const gNoise = root.actions.map(() =>
+        gumbelSample ? sampleGumbel(rng) : 0
+      );
+      const { logActionPriors: logPriors } = gumbelImprovedPolicy(
+        root,
+        gumbelCVisit,
+        gumbelCScale
+      );
+      const tieJitter = root.actions.map(() => rng() * 1e-11);
+
+      const candidates = root.actions
+        .map((_, i) => i)
+        .filter((i) => !root.invalid[i]);
+      candidates.sort(
+        (a, b) =>
+          gNoise[b] +
+          logPriors[b] +
+          tieJitter[b] -
+          (gNoise[a] + logPriors[a] + tieJitter[a])
+      );
+      const m = Math.min(
+        candidates.length,
+        Math.max(1, gumbelMaxActions),
+        Math.max(1, simulations)
+      );
+      let alive = candidates.slice(0, m);
+      const numPhases =
+        alive.length <= 1 ? 1 : Math.ceil(Math.log2(alive.length));
+      let simsLeft = simulations;
+
+      for (
+        let phase = 0;
+        phase < numPhases && simsLeft > 0 && alive.length > 0;
+        phase++
+      ) {
+        const phasesLeft = numPhases - phase;
+        const perAction = Math.max(
+          1,
+          Math.floor(simsLeft / (phasesLeft * alive.length))
+        );
+        const nextAlive: number[] = [];
+        for (const aIdx of alive) {
+          let valid = !root.invalid[aIdx];
+          for (let r = 0; r < perAction && simsLeft > 0 && valid; r++) {
+            valid = simulateOnce(aIdx);
+            if (valid) {
+              simsLeft--;
+            }
+          }
+          if (valid && !root.invalid[aIdx]) {
+            nextAlive.push(aIdx);
+          }
+        }
+        alive = nextAlive;
+        if (alive.length === 0) {
+          alive = root.actions.map((_, i) => i).filter((i) => !root.invalid[i]);
+          if (alive.length === 0) {
+            root.dead = true;
+            break;
+          }
+        }
+        const { scores } = gumbelImprovedPolicy(
+          root,
+          gumbelCVisit,
+          gumbelCScale
+        );
+        alive.sort(
+          (a, b) =>
+            gNoise[b] +
+            scores[b] +
+            tieJitter[b] -
+            (gNoise[a] + scores[a] + tieJitter[a])
+        );
+        if (phase < numPhases - 1 && alive.length > 1) {
+          alive = alive.slice(0, Math.max(1, Math.ceil(alive.length / 2)));
+        }
+      }
+
+      let ptr = 0;
+      while (simsLeft > 0 && alive.length > 0 && !root.dead) {
+        const aIdx = alive[ptr % alive.length];
+        if (simulateOnce(aIdx)) {
+          simsLeft--;
+          ptr++;
+        } else {
+          alive = alive.filter((x) => x !== aIdx);
+        }
+      }
+
+      if (alive.length > 0) {
+        const { scores } = gumbelImprovedPolicy(
+          root,
+          gumbelCVisit,
+          gumbelCScale
+        );
+        alive.sort(
+          (a, b) =>
+            gNoise[b] +
+            scores[b] +
+            tieJitter[b] -
+            (gNoise[a] + scores[a] + tieJitter[a])
+        );
+        gumbelWinner = alive[0];
+      } else if (root.actions.length > 0) {
+        gumbelWinner = 0;
+      }
+    }
   }
 
   const rootVisits = new Map<string, number>();
@@ -281,11 +429,21 @@ export function runMcts<S, A>(
     rootVisits.set(key, (rootVisits.get(key) || 0) + n);
     return n;
   });
+  const { policy: improvedPolicy } =
+    root.actions.length > 0
+      ? gumbelImprovedPolicy(root, gumbelCVisit, gumbelCScale)
+      : { policy: [] };
+  if (gumbelWinner === -1 && visits.length > 0) {
+    const maxV = Math.max(...visits);
+    gumbelWinner = visits.indexOf(maxV);
+  }
   return {
     actions: root.actions,
     keys: root.keys,
     visits,
     priors: root.priors,
+    improvedPolicy,
+    selectedIdx: gumbelWinner,
     childValues: root.children.map((c) =>
       c && c.N > 0 ? c.W.map((w) => w / c.N) : null
     ),
@@ -369,6 +527,147 @@ export function sampleIndex(probs: number[], rng: Rng): number {
     }
   }
   return probs.length - 1;
+}
+
+export function sampleGumbel(rng: Rng): number {
+  const u = Math.max(1e-12, Math.min(1 - 1e-12, rng()));
+  return -Math.log(-Math.log(u));
+}
+
+/**
+ * Completed Q-values q_hat(a) at `node` (Danihelka et al. 2022, eq. 10):
+ * visited actions use their empirical mean W[p]/N; unvisited actions use the
+ * prior-weighted value mix v_mix of the evaluator value and visited Qs.
+ */
+export function completedQValues<S, A>(node: MctsNode<S, A>): number[] {
+  const p = node.player;
+  const vNet = node.value[p] ?? 0;
+  let sumVisits = 0;
+  let priorVisited = 0;
+  let weightedQ = 0;
+  for (let i = 0; i < node.actions.length; i++) {
+    if (node.invalid[i]) {
+      continue;
+    }
+    const c = node.children[i];
+    if (c && c.N > 0) {
+      sumVisits += c.N;
+      const pr = node.rawPriors[i] ?? node.priors[i] ?? 0;
+      priorVisited += pr;
+      weightedQ += pr * (c.W[p] / c.N);
+    }
+  }
+  const vMix =
+    sumVisits > 0 && priorVisited > 0
+      ? (vNet + sumVisits * (weightedQ / priorVisited)) / (1 + sumVisits)
+      : vNet;
+  return node.actions.map((_, i) => {
+    if (node.invalid[i]) {
+      return -Infinity;
+    }
+    const c = node.children[i];
+    return c && c.N > 0 ? c.W[p] / c.N : vMix;
+  });
+}
+
+/**
+ * Gumbel AlphaZero's analytical policy improvement:
+ *   scores[a] = log(rawPriors[a]) + (cVisit + max_b N(b)) * cScale * completedQ(a)
+ *   policy    = maskedSoftmax(scores)
+ */
+/**
+ * Gumbel AlphaZero's `qtransform_completed_by_mix_value` (DeepMind `mctx`):
+ *   1. Complete unvisited Q-values with v_mix (eq. 10).
+ *   2. Rescale completed Q-values to [0, 1] via (q - minQ) / max(1e-8, maxQ - minQ).
+ *   3. scores[a] = log P(key(a)) + (cVisit + max_b N(b)) * cScale * rescaledQ(a),
+ *      with default cVisit = 50, cScale = 0.1.
+ */
+export function gumbelImprovedPolicy<S, A>(
+  node: MctsNode<S, A>,
+  cVisit = 50,
+  cScale = 0.1
+): { policy: number[]; scores: number[]; logActionPriors: number[] } {
+  const n = node.actions.length;
+  if (n === 0) {
+    return { policy: [], scores: [], logActionPriors: [] };
+  }
+  const keyMass = new Map<string, number>();
+  const keyCounts = new Map<string, number>();
+  for (let i = 0; i < n; i++) {
+    const k = node.keys[i];
+    if (k !== null && !node.invalid[i]) {
+      keyMass.set(
+        k,
+        (keyMass.get(k) || 0) + (node.rawPriors[i] ?? node.priors[i] ?? 0)
+      );
+      keyCounts.set(k, (keyCounts.get(k) || 0) + 1);
+    }
+  }
+  const logActionPriors = node.actions.map((_, i) => {
+    const k = node.keys[i];
+    const baseP =
+      k !== null && keyMass.has(k)
+        ? keyMass.get(k)!
+        : node.rawPriors[i] ?? node.priors[i] ?? 1 / n;
+    return Math.log(Math.max(1e-12, baseP));
+  });
+
+  const qHat = completedQValues(node);
+  let minQ = Infinity;
+  let maxQ = -Infinity;
+  let maxN = 0;
+  for (let i = 0; i < n; i++) {
+    if (node.invalid[i]) {
+      continue;
+    }
+    if (qHat[i] < minQ) {
+      minQ = qHat[i];
+    }
+    if (qHat[i] > maxQ) {
+      maxQ = qHat[i];
+    }
+    const c = node.children[i];
+    if (c && c.N > maxN) {
+      maxN = c.N;
+    }
+  }
+  const spanQ = maxQ > minQ ? maxQ - minQ : 0;
+  const sigmaScale = (cVisit + maxN) * cScale;
+  let maxScore = -Infinity;
+  const scores = node.actions.map((_, i) => {
+    if (node.invalid[i]) {
+      return -Infinity;
+    }
+    const normQ = spanQ > 1e-8 ? (qHat[i] - minQ) / spanQ : 0;
+    const sc = logActionPriors[i] + sigmaScale * normQ;
+    if (sc > maxScore) {
+      maxScore = sc;
+    }
+    return sc;
+  });
+  if (!Number.isFinite(maxScore)) {
+    return {
+      policy: node.actions.map(() => 1 / n),
+      scores,
+      logActionPriors,
+    };
+  }
+  let sumExp = 0;
+  const exps = scores.map((sc, i) => {
+    if (!Number.isFinite(sc)) {
+      return 0;
+    }
+    const mult = node.keys[i] !== null ? keyCounts.get(node.keys[i]!) || 1 : 1;
+    const e = Math.exp(sc - maxScore) / mult;
+    sumExp += e;
+    return e;
+  });
+  return {
+    policy:
+      sumExp > 0 ? exps.map((e) => e / sumExp) : node.actions.map(() => 1 / n),
+    scores,
+    logActionPriors,
+  };
 }
 
 export function sampleDirichlet(n: number, alpha: number, rng: Rng): number[] {

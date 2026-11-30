@@ -1,112 +1,116 @@
 {
- "positions": 471472,
- "games": 4004,
- "files": 851,
- "trainPositions": 448168,
- "heldOutPositions": 23304,
- "steps": 876,
- "seconds": 11.651272058486938,
+ "positions": 362937,
+ "games": 3202,
+ "files": 803,
+ "trainPositions": 344931,
+ "heldOutPositions": 18006,
+ "steps": 674,
+ "seconds": 10.377583980560303,
  "args": {
   "data": [
-   "data/az/run2"
+   "data/az/run3"
   ],
   "encoding": null,
-  "window": 4000,
-  "out": "weights/az/run2/gen-004",
-  "init": "weights/az/run2/gen-003/model.json",
+  "window": 3200,
+  "out": "weights/az/run3/gen-005",
+  "init": "weights/az/run3/gen-004/model.json",
+  "arch": "resnet",
+  "width": 256,
+  "blocks": 2,
   "hidden": "256,128",
   "epochs": 2,
   "batch": 1024,
-  "lr": 0.001,
+  "lr": 0.0002,
   "wd": 0.0001,
   "margin_weight": 0.5,
-  "q_weight": 0.25,
+  "margin_blend": 0.25,
+  "q_weight": 0.2,
   "holdout": 0.05,
-  "seed": 5,
+  "seed": 6,
   "device": "cpu",
-  "tag": "run2/gen-004",
+  "tag": "run3/gen-005",
   "overfit": 0,
   "steps": 200,
   "random_init": false,
   "export_fixture": null
  },
  "train": {
-  "policyCE": 1.8456989896708522,
-  "marginalCE": 1.8366723910145375,
-  "valueMSE": 0.2007962662255627,
-  "marginHuber": 0.08137825722324438
+  "policyCE": 1.699105743151992,
+  "marginalCE": 1.6164150789602478,
+  "valueMSE": 0.15640899716918147,
+  "marginHuber": 0.09671451585061515
  },
  "heldOutBefore": {
-  "policyCE": 1.8500370187931199,
-  "policyKL": 0.34170322459639907,
-  "marginalCE": 1.3785454113500917,
-  "marginalKL": 0.12909419612371542,
-  "valueMSE": 0.47532792358188913,
-  "valueSignAcc": 0.8358400424666018,
-  "endgameSignAcc": 0.9151989562948467,
-  "policyEntropy": 1.8577024538089708,
+  "policyCE": 1.6880396264266864,
+  "policyKL": 0.9078446961704397,
+  "marginalCE": 1.3112429601658857,
+  "marginalKL": 0.5157828812685065,
+  "valueMSE": 0.3699449189408652,
+  "valueSignAcc": 0.87785144398247,
+  "endgameSignAcc": 0.9484137931034483,
+  "policyEntropy": 1.742445915056447,
   "calibration": [
    {
     "v": "[-1.0,-0.6)",
-    "meanZ": -0.8225269604579949,
-    "n": 7511
+    "meanZ": -0.9088288288288289,
+    "n": 5550
    },
    {
     "v": "[-0.6,-0.2)",
-    "meanZ": -0.39197420279469725,
-    "n": 2791
+    "meanZ": -0.5665710774272839,
+    "n": 2441
    },
    {
     "v": "[-0.2,0.2)",
-    "meanZ": 0.042486231313926044,
-    "n": 2542
+    "meanZ": -0.09135399673735727,
+    "n": 1226
    },
    {
     "v": "[0.2,0.6)",
-    "meanZ": 0.45394508168230796,
-    "n": 2877
+    "meanZ": 0.4046771733604474,
+    "n": 1967
    },
    {
     "v": "[0.6,1.0)",
-    "meanZ": 0.8284320189898458,
-    "n": 7583
+    "meanZ": 0.8887423043095867,
+    "n": 6822
    }
   ]
  },
  "heldOut": {
-  "policyCE": 1.8515922260783986,
-  "policyKL": 0.34325840068957014,
-  "marginalCE": 1.3815947921385183,
-  "marginalKL": 0.13214357824455472,
-  "valueMSE": 0.6330770380587828,
-  "valueSignAcc": 0.7656816774307706,
-  "endgameSignAcc": 0.8769297673407263,
-  "policyEntropy": 1.8650629669710626,
+  "policyCE": 1.6918233877212863,
+  "policyKL": 0.9116284658328978,
+  "marginalCE": 1.3282964672067712,
+  "marginalKL": 0.5328364420795964,
+  "valueMSE": 0.4242271246227386,
+  "valueSignAcc": 0.8544218451511406,
+  "endgameSignAcc": 0.9379310344827586,
+  "policyEntropy": 1.6869626055350981,
   "calibration": [
    {
     "v": "[-1.0,-0.6)",
-    "meanZ": -0.7466585662211421,
-    "n": 6584
+    "meanZ": -0.8867814979678731,
+    "n": 5167
    },
    {
     "v": "[-0.6,-0.2)",
-    "meanZ": -0.25289706884798907,
-    "n": 2934
+    "meanZ": -0.5474234503360716,
+    "n": 2678
    },
    {
     "v": "[-0.2,0.2)",
-    "meanZ": -0.03361921097770154,
-    "n": 2915
+    "meanZ": -0.046794871794871795,
+    "n": 1560
    },
    {
     "v": "[0.2,0.6)",
-    "meanZ": 0.2160551897146441,
-    "n": 3189
+    "meanZ": 0.39950779327317476,
+    "n": 2438
    },
    {
     "v": "[0.6,1.0)",
-    "meanZ": 0.7147878156730019,
-    "n": 7682
+    "meanZ": 0.8870679863702742,
+    "n": 6163
    }
   ]
  }

@@ -13,6 +13,7 @@ import {
   GameOptions,
   LocationName,
   ResourceType,
+  Season,
 } from "../model/types";
 import {
   createSeededRng,
@@ -26,7 +27,7 @@ import {
 import { RandomBot, createBot } from "./bot";
 import { getLegalMoves, legalMovesInternals } from "./legalMoves";
 import { playGame, runArena } from "./arena";
-import { determinize } from "./determinize";
+import { determinize, inferKnownOpponentCards } from "./determinize";
 import { playBotTurns } from "./botRunner";
 import { clampWeights, evaluate, handTunedWeights } from "./evaluations";
 import { BOT_DIFFICULTIES } from "./difficulties";
@@ -583,6 +584,11 @@ describe("botSpecs", () => {
     expect(parseBotSpec("AZ:weights/az/x/best").modelFile).to.be(
       "weights/az/x/best"
     );
+    expect(
+      formatBotSpec(
+        parseBotSpec("AZ:weights/az/x/best:sims=120:k=4:gumbel=1:ismcts=1")
+      )
+    ).to.be("AZ:weights/az/x/best:sims=120:k=4:gumbel=1:ismcts=1");
     expect(() => parseBotSpec("AZ")).to.throwException(/model/);
     expect(() => parseBotSpec("GREEDY:sims=abc")).to.throwException();
     expect(() => parseBotSpec("NOPE")).to.throwException();
@@ -798,5 +804,88 @@ describe("Phase 1 engine & evaluation improvements", () => {
       expect(row[5] >= 0).to.be(true); // handCards >= 0
       expect(row[row.length - 1] < 0).to.be(true); // bestOponentsPoints < 0
     });
+  });
+});
+
+describe("Phase 3 belief tracking in determinize", () => {
+  it("pins opponent Meadow draws in determinizations and clears them on blind discards", () => {
+    let gs = testInitialGameState({
+      cardsInHand: [CardName.MINE],
+      meadowCards: [
+        CardName.FARM,
+        CardName.POST_OFFICE,
+        CardName.KING,
+        CardName.QUEEN,
+        CardName.INN,
+        CardName.CRANE,
+        CardName.CHAPEL,
+        CardName.STOREHOUSE,
+      ],
+    });
+    const initJson = gs.toJSON({ includePrivate: true, isRoot: false });
+    initJson.players[0].currentSeason = Season.SPRING;
+    initJson.players[0].numWorkers = 0;
+    initJson.players[0].cardsInHand = [CardName.BARD, CardName.TWIG_BARGE];
+    initJson.players[0].numCardsInHand = 2;
+    initJson.players[0].resources[ResourceType.TWIG] = 3;
+    initJson.players[0].resources[ResourceType.RESIN] = 2;
+    gs = GameState.fromJSON(initJson);
+    const [opp, viewer] = gs.players;
+
+    // Opponent prepares for Summer and publicly selects FARM + POST_OFFICE from Meadow.
+    gs = gs.next({ inputType: GameInputType.PREPARE_FOR_SEASON });
+    const pickMeadow = getLegalMoves(gs, { maxPerInput: 64 }).find(
+      (m) =>
+        m.inputType === GameInputType.SELECT_CARDS &&
+        m.clientOptions.selectedCards.includes(CardName.FARM) &&
+        m.clientOptions.selectedCards.includes(CardName.POST_OFFICE)
+    )!;
+    expect(pickMeadow).to.not.be(undefined);
+    gs = gs.next(pickMeadow);
+    // Viewer passes turn by placing worker on Basic 1 Berry.
+    gs = gs.next({
+      inputType: GameInputType.PLACE_WORKER,
+      clientOptions: { location: LocationName.BASIC_ONE_BERRY },
+    });
+    // Opponent plays FARM from hand; POST_OFFICE remains publicly known in opp's hand!
+    const playFarm = playCardMovesFor(gs, CardName.FARM).find(
+      (m) => m.clientOptions.source !== "MEADOW" && !m.clientOptions.fromMeadow
+    )!;
+    gs = gs.next(playFarm);
+
+    const beliefs = inferKnownOpponentCards(gs, viewer.playerId);
+    expect(beliefs.get(opp.playerId)).to.eql([CardName.POST_OFFICE]);
+
+    const rng = createSeededRng(31);
+    for (let k = 0; k < 12; k++) {
+      const world = determinize(gs, viewer.playerId, rng, beliefs);
+      const worldOpp = world.getPlayer(opp.playerId);
+      expect(worldOpp.getCardsInHand().length).to.be(
+        gs.getPlayer(opp.playerId).getCardsInHand().length
+      );
+      expect(worldOpp.getCardsInHand().includes(CardName.POST_OFFICE)).to.be(
+        true
+      );
+    }
+
+    // Viewer moves so opponent acts again and discards 2 secret cards at Haven:
+    // since viewer cannot know whether POST_OFFICE was discarded, pin clears safely.
+    gs = gs.next({
+      inputType: GameInputType.PLACE_WORKER,
+      clientOptions: { location: LocationName.BASIC_ONE_STONE },
+    });
+    gs = gs.next({
+      inputType: GameInputType.PLACE_WORKER,
+      clientOptions: { location: LocationName.HAVEN },
+    });
+    const havenDiscard = getLegalMoves(gs).find(
+      (m) =>
+        m.inputType === GameInputType.DISCARD_CARDS &&
+        m.clientOptions.cardsToDiscard.length === 2
+    )!;
+    gs = gs.next(havenDiscard);
+    gs = gs.next(getLegalMoves(gs)[0]);
+    const afterHaven = inferKnownOpponentCards(gs, viewer.playerId);
+    expect(afterHaven.get(opp.playerId) || []).to.eql([]);
   });
 });

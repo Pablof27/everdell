@@ -12,7 +12,7 @@ import { toGameText, resourceMapToGameText } from "./gameText";
 import { sumResources, GainAnyResource } from "./gameStatePlayHelpers";
 import { GameState, GameStatePlayFn } from "./gameState";
 import cloneDeep from "lodash/cloneDeep";
-import { shuffle } from "./random";
+import { Rng, shuffle } from "./random";
 
 export class TrainCarTile implements IGameTextEntity {
   readonly name: TrainCarTileName;
@@ -149,6 +149,10 @@ export class TrainCarTileStack {
     }
     this.revealed[position] = next;
     return next;
+  }
+
+  shuffleRest(rng?: Rng): void {
+    this.rest = shuffle(this.rest, rng);
   }
 
   clone(): TrainCarTileStack {

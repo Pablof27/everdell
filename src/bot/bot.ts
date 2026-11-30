@@ -42,6 +42,8 @@ export type CreateBotOptions = {
   simulations?: number;
   determinizations?: number;
   cPuct?: number;
+  gumbel?: boolean;
+  ismcts?: boolean;
   // MCTS_V: temperature of tanh(ΔV / temperature), value mode, and whether to
   // resolve pending sub-inputs greedily at the leaves (see LinearEvaluator).
   valueTemperature?: number;
@@ -54,7 +56,15 @@ export type CreateBotOptions = {
 };
 
 export function createBot(botType: BotType, opts: CreateBotOptions = {}): Bot {
-  const { name, rng, simulations, determinizations, cPuct } = opts;
+  const {
+    name,
+    rng,
+    simulations,
+    determinizations,
+    cPuct,
+    gumbel,
+    ismcts,
+  } = opts;
   switch (botType) {
     case "RANDOM":
       return new RandomBot(opts);
@@ -71,6 +81,8 @@ export function createBot(botType: BotType, opts: CreateBotOptions = {}): Bot {
         simulations,
         determinizations,
         cPuct,
+        gumbel,
+        ismcts,
         evaluator: new LinearEvaluator(opts.weights ?? handTunedWeights(), {
           temperature: opts.valueTemperature,
           mode: opts.valueMode ?? "rootPlayer",
@@ -90,6 +102,8 @@ export function createBot(botType: BotType, opts: CreateBotOptions = {}): Bot {
         simulations,
         determinizations,
         cPuct,
+        gumbel,
+        ismcts,
         evaluator: new NetworkEvaluator(opts.model),
       });
     default:

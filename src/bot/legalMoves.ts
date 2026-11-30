@@ -438,6 +438,17 @@ function getPendingInputMoves(
       if (pending.eventContext === EventName.SPECIAL_MASQUERADE_INVITATIONS) {
         minToSelect = Math.max(1, minToSelect);
       }
+      // Preparing for Summer offers up to 2 free Meadow cards (already capped by
+      // remaining hand capacity); taking fewer than maxToSelect throws away free cards.
+      if (
+        pending.prevInputType === GameInputType.PREPARE_FOR_SEASON &&
+        !pending.cardContext &&
+        !pending.eventContext &&
+        !pending.adornmentContext &&
+        !pending.locationContext
+      ) {
+        minToSelect = Math.min(pending.maxToSelect, pending.cardOptions.length);
+      }
       // Filtered below, so enumerate every pair first: capping before filtering can leave nothing.
       const drawTwoFromMeadow =
         pending.locationContext ===

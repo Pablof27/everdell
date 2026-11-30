@@ -11,7 +11,7 @@ import { GameState, GameStatePointsFn } from "./gameState";
 import { Player } from "./player";
 import { toGameText } from "./gameText";
 import cloneDeep from "lodash/cloneDeep";
-import { shuffle } from "./random";
+import { Rng, shuffle } from "./random";
 import { VisitorStackJSON } from "./jsonTypes";
 
 // Newleaf Visitors
@@ -417,6 +417,10 @@ export class VisitorStack {
 
     this.revealed[position] = next;
     return next;
+  }
+
+  shuffleRest(rng?: Rng): void {
+    this.rest = shuffle(this.rest, rng);
   }
 
   clone(): VisitorStack {
