@@ -20,12 +20,16 @@ import { deriveSeed } from "../model/random";
 import { BotSpec, parseBotSpec } from "./botSpecs";
 import { createBotWorkerPool, BotWorkerPool } from "./matches";
 import { SelfPlayJob, SelfPlayResult } from "./botWorker";
+import { EncodingProfile } from "./encodeState";
 import { MctsSelfPlayOptions, encodingInfo } from "./selfplay";
 import { parseArgs } from "./cliArgs";
 
 export type SelfPlayRunOptions = {
   pool: BotWorkerPool;
   spec: BotSpec;
+  opponentSpecs?: BotSpec[];
+  leagueProb?: number;
+  encodingProfile?: EncodingProfile;
   numGames: number;
   // Games of batch b have seeds deriveSeed(seed, b, i).
   seed: number;
@@ -38,17 +42,24 @@ export type SelfPlayRunOptions = {
   onBatch?: (result: SelfPlayResult, done: number) => void;
 };
 
-export function writeEncodingFile(dir: string, numPlayers = 2): void {
+export function writeEncodingFile(
+  dir: string,
+  numPlayers = 2,
+  encodingProfile: EncodingProfile = "full"
+): void {
   fs.mkdirSync(dir, { recursive: true });
   fs.writeFileSync(
     path.join(dir, "encoding.json"),
-    JSON.stringify(encodingInfo(numPlayers)) + "\n"
+    JSON.stringify(encodingInfo(numPlayers, encodingProfile)) + "\n"
   );
 }
 
 export async function runSelfPlay({
   pool,
   spec,
+  opponentSpecs,
+  leagueProb,
+  encodingProfile = "full",
   numGames,
   seed,
   batchSize,
@@ -59,7 +70,7 @@ export async function runSelfPlay({
   info,
   onBatch,
 }: SelfPlayRunOptions): Promise<SelfPlayResult[]> {
-  writeEncodingFile(outDir);
+  writeEncodingFile(outDir, 2, encodingProfile);
   const numBatches = Math.ceil(numGames / batchSize);
   let done = 0;
   return Promise.all(
@@ -68,6 +79,9 @@ export async function runSelfPlay({
       const job: SelfPlayJob = {
         type: "selfplay",
         spec,
+        opponentSpecs,
+        leagueProb,
+        encodingProfile,
         seeds: Array.from({ length: count }, (_, i) => deriveSeed(seed, b, i)),
         botSeed: deriveSeed(seed, b, 1000003),
         outFile: path.join(outDir, `batch-${String(b).padStart(5, "0")}.bin`),
@@ -123,15 +137,20 @@ async function main(): Promise<void> {
   };
   const numWorkers = Math.max(1, num("workers", os.cpus().length - 1));
   const pool = createBotWorkerPool(numWorkers);
+  const encodingProfile: EncodingProfile =
+    args.profile === "base2p" ? "base2p" : "full";
   const start = Date.now();
   console.log(
     `Self-play: ${numGames} games with ${JSON.stringify(spec)}, ` +
-      `${JSON.stringify(search)}, ${numWorkers} workers -> ${outDir}`
+      `profile=${encodingProfile}, ${JSON.stringify(
+        search
+      )}, ${numWorkers} workers -> ${outDir}`
   );
   try {
     const results = await runSelfPlay({
       pool,
       spec,
+      encodingProfile,
       numGames,
       seed: num("seed", 1),
       batchSize: num("batch", 4),

@@ -40,6 +40,7 @@ import {
   writeEncodingFile,
 } from "./selfplayCli";
 import { SelfPlayResult } from "./botWorker";
+import { EncodingProfile } from "./encodeState";
 import { MctsSelfPlayOptions } from "./selfplay";
 
 type LoopState = {
@@ -110,6 +111,13 @@ async function main(): Promise<void> {
   const dets = num("dets", 1);
   const gumbel = bool("gumbel", false);
   const ismcts = bool("ismcts", false);
+  const encodingProfile: EncodingProfile =
+    str("profile", "full") === "base2p" ? "base2p" : "full";
+  const leagueProb = num("leagueProb", 0);
+  const extraLeagueBots: BotSpec[] = str("leagueBots", "")
+    .split(",")
+    .filter((s) => s)
+    .map(parseBotSpec);
   const window = num("window", 3000);
   const seed = num("seed", 1);
   const baseLr = num("lr", 0.001);
@@ -151,10 +159,14 @@ async function main(): Promise<void> {
     str("qWeight", "0.25"),
     "--margin-blend",
     str("marginBlend", "0.25"),
+    "--aux-weight",
+    str("auxWeight", "0.25"),
+    "--device",
+    str("device", "auto"),
   ];
 
   fs.mkdirSync(modelRoot, { recursive: true });
-  writeEncodingFile(dataRoot);
+  writeEncodingFile(dataRoot, 2, encodingProfile);
   const stateFile = path.join(modelRoot, "state.json");
   const csvFile = path.join(modelRoot, "progress.csv");
   const pool = createBotWorkerPool(numWorkers);
@@ -233,6 +245,7 @@ async function main(): Promise<void> {
           const results = await runSelfPlay({
             pool,
             spec: warmBot,
+            encodingProfile,
             numGames: warmGames,
             seed: seed * 7919,
             batchSize: 8,
@@ -320,19 +333,37 @@ async function main(): Promise<void> {
       const start = Date.now();
       const name = genName(gen);
       const bestDir = path.join(modelRoot, "best");
+      const genDataDir = path.join(dataRoot, name);
+      // Clean any partial batch files from an interrupted prior attempt at `gen`.
+      fs.rmSync(genDataDir, { recursive: true, force: true });
       console.log(`\n=== Generation ${gen} (best: ${state.best})`);
 
-      // 1. Self-play with the best network.
+      // 1. Self-play with the best network (plus optional PFSP checkpoint league).
+      const leagueOpponents: BotSpec[] = [];
+      if (leagueProb > 0) {
+        leagueOpponents.push(...extraLeagueBots);
+        for (let prevG = Math.max(0, gen - 3); prevG < gen - 1; prevG++) {
+          const prevDir = path.join(modelRoot, genName(prevG));
+          if (fs.existsSync(path.join(prevDir, "model.json"))) {
+            leagueOpponents.push(
+              azSpec(prevDir, Math.max(36, Math.round(sims / 3)))
+            );
+          }
+        }
+      }
       const selfPlay: SelfPlayResult[] = await runSelfPlay({
         pool,
         spec: azSpec(bestDir, sims),
+        opponentSpecs: leagueOpponents,
+        leagueProb,
+        encodingProfile,
         numGames,
         seed: seed * 1000003 + gen,
         batchSize: 4,
         outDir: path.join(dataRoot, name),
         search,
         gameOptions,
-        info: { generation: gen, model: state.best },
+        info: { generation: gen, model: state.best, leagueProb },
         onBatch: (_, done) => {
           const s = (Date.now() - start) / 1000;
           process.stdout.write(
@@ -352,6 +383,8 @@ async function main(): Promise<void> {
         "train/train.py",
         "--data",
         dataRoot,
+        "--encoding",
+        path.join(dataRoot, "encoding.json"),
         "--out",
         candidateDir,
         "--init",

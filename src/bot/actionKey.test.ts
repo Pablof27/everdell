@@ -11,6 +11,9 @@ import {
 import {
   ACTION_KEYS,
   ACTION_KEY_INDEX,
+  BASE2P_ACTION_KEYS,
+  BASE2P_MARGINAL_KEYS,
+  BASE2P_MARGINAL_KEY_INDEX,
   MARGINAL_KEYS,
   MARGINAL_KEY_INDEX,
   NUM_ACTION_KEYS,
@@ -316,5 +319,27 @@ describe("actionKey", () => {
       zeroM
     );
     expect(twigBargeRes > twigBargeQueen).to.be(true);
+
+    // In base2p profile, activations map to dedicated ACTIVATE: while Ruins stays DROP:.
+    expect(BASE2P_ACTION_KEYS.length).to.be(321);
+    expect(BASE2P_MARGINAL_KEYS.length).to.be(209);
+    const owner = gs.activePlayerId;
+    const farm = { cardName: CardName.FARM, cardOwnerId: owner };
+    const b2pAct = marginalMove(
+      gs,
+      {
+        inputType: GameInputType.SELECT_PLAYED_CARDS,
+        prevInputType: GameInputType.PLAY_CARD,
+        cardContext: CardName.MINER_MOLE,
+        cardOptions: [farm],
+        minToSelect: 1,
+        maxToSelect: 1,
+        clientOptions: { selectedCards: [farm] },
+      },
+      "base2p"
+    );
+    expect(b2pAct!.elemWeights[0][0]).to.be(
+      BASE2P_MARGINAL_KEY_INDEX.get("ACTIVATE:Farm")
+    );
   });
 });

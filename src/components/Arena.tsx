@@ -94,6 +94,9 @@ const toBotSpec = (
       weights: botWeights,
       simulations: botConfig?.simulations,
       determinizations: botConfig?.determinizations,
+      gumbel: botConfig?.gumbel,
+      ismcts: botConfig?.ismcts,
+      adaptiveBudget: botConfig?.adaptiveBudget,
       modelFile: botConfig?.modelFile,
     };
   }

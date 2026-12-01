@@ -351,9 +351,10 @@ export type BotConfig = {
   // Simulations per search, searches (determinizations) per move.
   simulations?: number;
   determinizations?: number;
-  // Phase 3 search algorithms: Gumbel Sequential Halving & Information-Set MCTS.
+  // Phase 3+ search algorithms: Gumbel Sequential Halving, IS-MCTS & adaptive budget.
   gumbel?: boolean;
   ismcts?: boolean;
+  adaptiveBudget?: boolean;
 };
 
 export enum Season {

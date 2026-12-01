@@ -1,0 +1,3 @@
+gen,best,accepted,gateWinRate,games,positions,selfplayVP,selfplayMoves,policyCE,policyKL,valueMSE,signAcc,endgameSignAcc,policyEntropy,winRate_GREEDY,elo_GREEDY,winRate_AZ,elo_AZ,minutes
+1,gen-001,1,,650,66296,53.09,114.7,1.4740,1.0641,0.5769,0.7879,0.8999,1.5436,0.775,215,0.487,-9,9.1
+2,gen-002,1,,650,66522,53.01,113.5,1.7994,0.9778,0.4784,0.8219,0.9146,1.7240,0.787,228,0.450,-35,8.5

@@ -4,7 +4,7 @@
 // deck-revealing plays average Q over many sampled worlds without strategy fusion.
 import { GameState } from "../model/gameState";
 import { CardName, GameInput, GameInputType } from "../model/types";
-import { encodeStateRaw } from "./encodeState";
+import { EncodingProfile, encodeStateRaw } from "./encodeState";
 import {
   Evaluator,
   MctsNode,
@@ -187,6 +187,7 @@ export type IsMctsOptions = Omit<
   viewerPlayerId: string;
   numWorlds?: number;
   reuseIsNode?: IsNode;
+  encodingProfile?: EncodingProfile;
 };
 
 export type IsMctsResult = MctsResult<GameInput, GameState> & {
@@ -217,6 +218,7 @@ export function runIsMcts(
     rng,
     rootActions,
     reuseIsNode,
+    encodingProfile = "full",
   } = opts;
 
   const baseGame = makeGame(rootState);
@@ -361,7 +363,7 @@ export function runIsMcts(
     let viewerRaw: Uint8Array | null = null;
     let obsHash = 0;
     if (canShareViewerLegal && node.player === rootMirror.player) {
-      viewerRaw = encodeStateRaw(s, node.player);
+      viewerRaw = encodeStateRaw(s, node.player, encodingProfile);
       if (node.anchorRaw === null) {
         node.anchorRaw = viewerRaw;
       }

@@ -8,15 +8,20 @@ import { GameState } from "../model/gameState";
 import { GameInput, GameInputPlayCard, GameInputType } from "../model/types";
 import { Evaluation, Evaluator } from "./mcts";
 import {
-  ACTION_KEYS,
-  ACTION_KEY_INDEX,
-  MARGINAL_KEYS,
   MarginalMove,
+  actionKeyIndexForProfile,
+  actionKeysForProfile,
+  marginalKeysForProfile,
   marginalMove,
   paymentVariantLogit,
   paymentVariantMarginalKeys,
 } from "./actionKey";
-import { encodeStateRaw, featureScales, stateDim } from "./encodeState";
+import {
+  EncodingProfile,
+  encodeStateRaw,
+  featureScales,
+  stateDim,
+} from "./encodeState";
 
 export const MODEL_FORMAT = "everdell-az-mlp";
 
@@ -41,6 +46,7 @@ export type LayerSpec = {
 export type ModelManifest = {
   format: typeof MODEL_FORMAT;
   version: 1;
+  encodingProfile?: EncodingProfile;
   numPlayers: number;
   stateDim: number;
   // Action vocabulary (policy outputs), optional marginal vocabulary, and
@@ -73,6 +79,7 @@ function arraysEqual(a: readonly unknown[], b: readonly unknown[]): boolean {
 
 export class AzModel {
   readonly manifest: ModelManifest;
+  readonly encodingProfile: EncodingProfile;
   readonly numPlayers: number;
   readonly stateDim: number;
   private readonly params: Float32Array;
@@ -87,6 +94,8 @@ export class AzModel {
   private readonly hidden: Float32Array[];
   private readonly scratchA: Float32Array[];
   private readonly scratchB: Float32Array[];
+  private readonly resW1T: (Float32Array | null)[];
+  private readonly resW2T: (Float32Array | null)[];
 
   constructor(manifest: ModelManifest, params: Float32Array) {
     if (manifest.format !== MODEL_FORMAT || manifest.version !== 1) {
@@ -94,28 +103,31 @@ export class AzModel {
         `Unsupported model format ${manifest.format} v${manifest.version}`
       );
     }
-    if (!arraysEqual(manifest.keys, ACTION_KEYS)) {
+    const profile: EncodingProfile = manifest.encodingProfile ?? "full";
+    const expectedKeys = actionKeysForProfile(profile);
+    const expectedMarginalKeys = marginalKeysForProfile(profile);
+    if (!arraysEqual(manifest.keys, expectedKeys)) {
       throw new Error(
         `The model's action vocabulary (${manifest.keys.length} keys) differs ` +
-          `from the current one (${ACTION_KEYS.length} keys)`
+          `from the ${profile} one (${expectedKeys.length} keys)`
       );
     }
     if (
       manifest.heads.marginal !== undefined &&
-      !arraysEqual(manifest.marginalKeys || [], MARGINAL_KEYS)
+      !arraysEqual(manifest.marginalKeys || [], expectedMarginalKeys)
     ) {
       throw new Error(
-        `The model's marginal vocabulary differs from the current one (${MARGINAL_KEYS.length} keys)`
+        `The model's marginal vocabulary differs from the ${profile} one (${expectedMarginalKeys.length} keys)`
       );
     }
-    const dim = stateDim(manifest.numPlayers);
+    const dim = stateDim(manifest.numPlayers, profile);
     if (
       manifest.stateDim !== dim ||
-      !arraysEqual(manifest.scales, featureScales(manifest.numPlayers))
+      !arraysEqual(manifest.scales, featureScales(manifest.numPlayers, profile))
     ) {
       throw new Error(
         `The model's state encoding (${manifest.stateDim} features) differs ` +
-          `from the current one (${dim} features)`
+          `from the ${profile} one (${dim} features)`
       );
     }
     if (params.length !== manifest.numParams) {
@@ -138,8 +150,8 @@ export class AzModel {
       (x): x is string => x !== undefined
     );
     this.trunk = manifest.layers.filter((l) => !headNames.includes(l.name));
-    this.policy = head(manifest.heads.policy, ACTION_KEYS.length)!;
-    this.marginal = head(manifest.heads.marginal, MARGINAL_KEYS.length);
+    this.policy = head(manifest.heads.policy, expectedKeys.length)!;
+    this.marginal = head(manifest.heads.marginal, expectedMarginalKeys.length);
     this.value = head(manifest.heads.value, 1)!;
     this.margin = head(manifest.heads.margin, 1);
     let width = dim;
@@ -204,6 +216,7 @@ export class AzModel {
     }
 
     this.manifest = manifest;
+    this.encodingProfile = profile;
     this.numPlayers = manifest.numPlayers;
     this.stateDim = dim;
     this.params = params;
@@ -219,6 +232,22 @@ export class AzModel {
     this.hidden = this.trunk.map((l) => new Float32Array(l.out));
     this.scratchA = this.trunk.map((l) => new Float32Array(l.out));
     this.scratchB = this.trunk.map((l) => new Float32Array(l.out));
+    const transposeSquare = (offW: number, d: number): Float32Array => {
+      const wt = new Float32Array(d * d);
+      for (let j = 0; j < d; j++) {
+        const srcRow = offW + j * d;
+        for (let i = 0; i < d; i++) {
+          wt[i * d + j] = params[srcRow + i];
+        }
+      }
+      return wt;
+    };
+    this.resW1T = this.trunk.map((l) =>
+      l.type === "resblock" ? transposeSquare(l.offsetW, l.out) : null
+    );
+    this.resW2T = this.trunk.map((l) =>
+      l.type === "resblock" ? transposeSquare(l.offsetW2!, l.out) : null
+    );
   }
 
   get hasMarginalHead(): boolean {
@@ -371,7 +400,7 @@ export class AzModel {
       const d = layer.out;
       const buf1 = this.scratchA[idx];
       const buf2 = this.scratchB[idx];
-      this.linearRaw(d, d, layer.offsetW, layer.offsetB, x, buf1);
+      this.linearTransposedSparse(d, this.resW1T[idx]!, layer.offsetB, x, buf1);
       this.layerNorm(
         buf1,
         buf1,
@@ -380,7 +409,13 @@ export class AzModel {
         layer.eps ?? 1e-5
       );
       activate(layer.activation, buf1);
-      this.linearRaw(d, d, layer.offsetW2!, layer.offsetB2!, buf1, buf2);
+      this.linearTransposedSparse(
+        d,
+        this.resW2T[idx]!,
+        layer.offsetB2!,
+        buf1,
+        buf2
+      );
       this.layerNorm(
         buf2,
         buf2,
@@ -394,6 +429,36 @@ export class AzModel {
       activate(layer.activation, out);
     } else {
       this.linear(layer, x, out);
+    }
+  }
+
+  private linearTransposedSparse(
+    d: number,
+    wT: Float32Array,
+    offsetB: number,
+    x: Float32Array,
+    out: Float32Array
+  ): void {
+    const p = this.params;
+    for (let j = 0; j < d; j++) {
+      out[j] = p[offsetB + j];
+    }
+    const limit = d - 3;
+    for (let i = 0; i < d; i++) {
+      const xi = x[i];
+      if (xi !== 0) {
+        const col = i * d;
+        let j = 0;
+        for (; j < limit; j += 4) {
+          out[j] += wT[col + j] * xi;
+          out[j + 1] += wT[col + j + 1] * xi;
+          out[j + 2] += wT[col + j + 2] * xi;
+          out[j + 3] += wT[col + j + 3] * xi;
+        }
+        for (; j < d; j++) {
+          out[j] += wT[col + j] * xi;
+        }
+      }
     }
   }
 
@@ -585,6 +650,8 @@ export class NetworkEvaluator implements Evaluator<GameState, GameInput> {
         `The model plays ${this.model.numPlayers}-player games, not ${n}`
       );
     }
+    const profile = this.model.encodingProfile;
+    const keyIndexTable = actionKeyIndexForProfile(profile);
     const seat = s.players.findIndex((p) => p.playerId === s.activePlayerId);
     const slotOfKey = new Map<string, number>();
     const keyIndices: number[] = [];
@@ -593,7 +660,7 @@ export class NetworkEvaluator implements Evaluator<GameState, GameInput> {
     let numKeyed = 0;
     let hasMultiPaymentPlay = false;
     keys.forEach((key, moveIdx) => {
-      const k = key === null ? undefined : ACTION_KEY_INDEX.get(key);
+      const k = key === null ? undefined : keyIndexTable.get(key);
       if (k === undefined) {
         return;
       }
@@ -618,7 +685,11 @@ export class NetworkEvaluator implements Evaluator<GameState, GameInput> {
       this.model.hasMarginalHead && (hasUnkeyed || hasMultiPaymentPlay);
     const decomps: (MarginalMove | null)[] =
       this.model.hasMarginalHead && hasUnkeyed
-        ? legal.map((m, i) => (keys[i] === null ? marginalMove(s, m) : null))
+        ? legal.map((m, i) =>
+            keys[i] === null || !keyIndexTable.has(keys[i]!)
+              ? marginalMove(s, m, profile)
+              : null
+          )
         : [];
     const slotOfMarginal = new Map<number, number>();
     const marginalIndices: number[] = [];
@@ -643,7 +714,8 @@ export class NetworkEvaluator implements Evaluator<GameState, GameInput> {
           ) {
             members.forEach((mi) => {
               paymentVariantMarginalKeys(
-                legal[mi] as GameInputPlayCard
+                legal[mi] as GameInputPlayCard,
+                profile
               ).forEach(addM);
             });
           }
@@ -651,7 +723,7 @@ export class NetworkEvaluator implements Evaluator<GameState, GameInput> {
       }
     }
 
-    const raw = encodeStateRaw(s, seat);
+    const raw = encodeStateRaw(s, seat, profile);
     const { h, value } = this.getTrunk(raw);
     const { logits, marginalLogits } = this.model.evaluateSelectedHeads(
       h,
@@ -679,7 +751,12 @@ export class NetworkEvaluator implements Evaluator<GameState, GameInput> {
         priors[members[0]] = mass;
       } else if (legal[members[0]].inputType === GameInputType.PLAY_CARD) {
         const vScores = members.map((mi) =>
-          paymentVariantLogit(s, legal[mi] as GameInputPlayCard, getMLogit)
+          paymentVariantLogit(
+            s,
+            legal[mi] as GameInputPlayCard,
+            getMLogit,
+            profile
+          )
         );
         const weights = softmax(vScores);
         members.forEach((mi, j) => {
@@ -700,7 +777,7 @@ export class NetworkEvaluator implements Evaluator<GameState, GameInput> {
     const unkeyedIndices: number[] = [];
     const unkeyedScores: number[] = [];
     decomps.forEach((d, i) => {
-      if (keys[i] === null) {
+      if (keys[i] === null || !keyIndexTable.has(keys[i]!)) {
         unkeyedIndices.push(i);
         if (!d) {
           unkeyedScores.push(0);

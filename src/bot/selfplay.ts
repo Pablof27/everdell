@@ -5,19 +5,21 @@
 import cloneDeep from "lodash/cloneDeep";
 import { GameState } from "../model/gameState";
 import { Player } from "../model/player";
-import { GameInput, GameOptions } from "../model/types";
+import { EventName, GameInput, GameOptions } from "../model/types";
 import { Rng, createSeededRng, withRng } from "../model/random";
 import { getLegalMoves } from "./legalMoves";
 import {
-  ACTION_KEYS,
-  ACTION_KEY_INDEX,
-  MARGINAL_KEYS,
   MarginalMove,
   NUM_MARGINAL_SIZES,
+  actionKeyIndexForProfile,
+  actionKeysForProfile,
+  marginalKeysForProfile,
   marginalMove,
   vocabularyKey,
 } from "./actionKey";
 import {
+  BASE_EVENTS,
+  EncodingProfile,
   encodeStateRaw,
   featureNames,
   featureScales,
@@ -49,6 +51,8 @@ export type PositionRecord = {
 export type GameRecord = {
   seed: number;
   points: number[];
+  finalCitySpaces?: number[];
+  finalEvents?: string[][];
   numMoves: number;
   positions: PositionRecord[];
 };
@@ -181,15 +185,18 @@ export class GreedySelfPlayer implements SelfPlayer {
 // null when no move is keyed.
 function policyByKey(
   keys: (string | null)[],
-  probs: number[]
+  probs: number[],
+  keyTable: ReadonlyMap<string, number>
 ): Map<number, number> | null {
   const byKey = new Map<number, number>();
   let total = 0;
   keys.forEach((key, i) => {
     if (key !== null) {
-      const k = ACTION_KEY_INDEX.get(key)!;
-      byKey.set(k, (byKey.get(k) || 0) + probs[i]);
-      total += probs[i];
+      const k = keyTable.get(key);
+      if (k !== undefined) {
+        byKey.set(k, (byKey.get(k) || 0) + probs[i]);
+        total += probs[i];
+      }
     }
   });
   if (!(total > 0)) {
@@ -251,6 +258,9 @@ function marginalPolicyByKey(
  */
 export function playSelfPlayGame({
   player,
+  opponent,
+  recordOpponent = false,
+  encodingProfile = "full",
   seed,
   numPlayers = 2,
   gameOptions = {},
@@ -258,12 +268,17 @@ export function playSelfPlayGame({
   maxMoves = 2000,
 }: {
   player: SelfPlayer;
+  opponent?: SelfPlayer;
+  recordOpponent?: boolean;
+  encodingProfile?: EncodingProfile;
   seed: number;
   numPlayers?: number;
   gameOptions?: Partial<GameOptions>;
   maxPerInput?: number;
   maxMoves?: number;
 }): GameRecord {
+  const keyTable = actionKeyIndexForProfile(encodingProfile);
+  const primarySeat = Math.abs(seed) % numPlayers;
   return withRng(createSeededRng(seed), () => {
     const players = Array.from(
       { length: numPlayers },
@@ -291,45 +306,54 @@ export function playSelfPlayGame({
       const seat = gameState.players.findIndex(
         (p) => p.playerId === gameState.activePlayerId
       );
-      const keys = legalMoves.map((m) => vocabularyKey(gameState, m));
-      const decomps = legalMoves.map((m, i) =>
-        keys[i] === null ? marginalMove(gameState, m) : null
-      );
-      const mSet = new Set<number>();
-      decomps.forEach((d) => {
-        if (d) {
-          mSet.add(d.sizeKey);
-          d.elemWeights.forEach(([eIdx]) => mSet.add(eIdx));
-        }
-      });
-      const legalMarginalKeys = Array.from(mSet).sort((a, b) => a - b);
+      const isPrimary = !opponent || seat === primarySeat;
+      const activePlayer = isPrimary ? player : opponent!;
+      const shouldRecord = isPrimary || recordOpponent;
+
       let decision: Decision =
         legalMoves.length === 1
           ? { moveIdx: 0, policy: null, rootValue: NaN }
-          : player.decide(gameState, legalMoves, numMoves);
-      const primaryPolicy = decision.policy
-        ? policyByKey(keys, decision.policy)
-        : null;
-      const { hasMarginal, marginalPolicy } =
-        primaryPolicy === null
-          ? marginalPolicyByKey(decomps, legalMarginalKeys, decision.policy)
-          : { hasMarginal: 0, marginalPolicy: null };
-      positions.push({
-        raw: encodeStateRaw(gameState, seat),
-        seat,
-        legalKeys: Array.from(
-          new Set(
-            keys
-              .filter((k): k is string => k !== null)
-              .map((k) => ACTION_KEY_INDEX.get(k)!)
-          )
-        ),
-        policy: primaryPolicy,
-        legalMarginalKeys,
-        hasMarginal,
-        marginalPolicy,
-        rootValue: decision.rootValue,
-      });
+          : activePlayer.decide(gameState, legalMoves, numMoves);
+
+      if (shouldRecord) {
+        const keys = legalMoves.map((m) =>
+          vocabularyKey(gameState, m, encodingProfile)
+        );
+        const decomps = legalMoves.map((m, i) =>
+          keys[i] === null ? marginalMove(gameState, m, encodingProfile) : null
+        );
+        const mSet = new Set<number>();
+        decomps.forEach((d) => {
+          if (d) {
+            mSet.add(d.sizeKey);
+            d.elemWeights.forEach(([eIdx]) => mSet.add(eIdx));
+          }
+        });
+        const legalMarginalKeys = Array.from(mSet).sort((a, b) => a - b);
+        const primaryPolicy = decision.policy
+          ? policyByKey(keys, decision.policy, keyTable)
+          : null;
+        const { hasMarginal, marginalPolicy } =
+          primaryPolicy === null
+            ? marginalPolicyByKey(decomps, legalMarginalKeys, decision.policy)
+            : { hasMarginal: 0, marginalPolicy: null };
+        positions.push({
+          raw: encodeStateRaw(gameState, seat, encodingProfile),
+          seat,
+          legalKeys: Array.from(
+            new Set(
+              keys
+                .filter((k): k is string => k !== null)
+                .map((k) => keyTable.get(k)!)
+            )
+          ),
+          policy: primaryPolicy,
+          legalMarginalKeys,
+          hasMarginal,
+          marginalPolicy,
+          rootValue: decision.rootValue,
+        });
+      }
       for (;;) {
         try {
           const mv = legalMoves[decision.moveIdx];
@@ -344,7 +368,7 @@ export function playSelfPlayGame({
           if (legalMoves.length === 0) {
             throw err;
           }
-          decision = player.decide(gameState, legalMoves, numMoves);
+          decision = activePlayer.decide(gameState, legalMoves, numMoves);
         }
       }
       numMoves++;
@@ -352,6 +376,10 @@ export function playSelfPlayGame({
     return {
       seed,
       points: gameState.players.map((p) => p.getPoints(gameState)),
+      finalCitySpaces: gameState.players.map((p) =>
+        p.getNumOccupiedSpacesInCity()
+      ),
+      finalEvents: gameState.players.map((p) => Object.keys(p.claimedEvents)),
       numMoves,
       positions,
     };
@@ -367,6 +395,7 @@ const MAGIC = "AZSP";
 
 // Shared with train/train.py (data/<run>/encoding.json and every file header).
 export type EncodingInfo = {
+  encodingProfile?: EncodingProfile;
   numPlayers: number;
   stateDim: number;
   scales: number[];
@@ -374,17 +403,26 @@ export type EncodingInfo = {
   keys: string[];
   marginalKeys: string[];
   numMarginalSizes: number;
+  events?: string[];
 };
 
-export function encodingInfo(numPlayers: number): EncodingInfo {
+export function encodingInfo(
+  numPlayers: number,
+  profile: EncodingProfile = "full"
+): EncodingInfo {
   return {
+    ...(profile !== "full" ? { encodingProfile: profile } : {}),
     numPlayers,
-    stateDim: stateDim(numPlayers),
-    scales: featureScales(numPlayers),
-    featureNames: featureNames(numPlayers),
-    keys: ACTION_KEYS.slice(),
-    marginalKeys: MARGINAL_KEYS.slice(),
+    stateDim: stateDim(numPlayers, profile),
+    scales: featureScales(numPlayers, profile),
+    featureNames: featureNames(numPlayers, profile),
+    keys: actionKeysForProfile(profile).slice(),
+    marginalKeys: marginalKeysForProfile(profile).slice(),
     numMarginalSizes: NUM_MARGINAL_SIZES,
+    events: (profile === "base2p"
+      ? BASE_EVENTS
+      : Object.values(EventName)
+    ).slice(),
   };
 }
 
@@ -424,6 +462,8 @@ export type SectionInfo = {
 export type GameMeta = {
   seed: number;
   points: number[];
+  finalCitySpaces?: number[];
+  finalEvents?: string[][];
   numMoves: number;
   numPositions: number;
 };
@@ -457,13 +497,14 @@ const pad4 = (n: number) => (n + 3) & ~3;
  */
 export function encodeSelfPlayFile(
   games: GameRecord[],
-  info: Record<string, unknown> = {}
+  info: Record<string, unknown> = {},
+  encodingProfile: EncodingProfile = "full"
 ): Uint8Array {
   if (games.length === 0) {
     throw new Error("No games to write");
   }
   const numPlayers = games[0].points.length;
-  const encoding = encodingInfo(numPlayers);
+  const encoding = encodingInfo(numPlayers, encodingProfile);
   const dim = encoding.stateDim;
   const numKeys = encoding.keys.length;
   const numMarginalKeys = encoding.marginalKeys.length;
@@ -523,6 +564,8 @@ export function encodeSelfPlayFile(
     games: games.map((g) => ({
       seed: g.seed,
       points: g.points,
+      ...(g.finalCitySpaces ? { finalCitySpaces: g.finalCitySpaces } : {}),
+      ...(g.finalEvents ? { finalEvents: g.finalEvents } : {}),
       numMoves: g.numMoves,
       numPositions: g.positions.length,
     })),

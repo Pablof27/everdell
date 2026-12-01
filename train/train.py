@@ -171,6 +171,52 @@ class Dataset:
         lengths = np.bincount(self.game)
         self.progress = (self.move + 1) / np.maximum(1, lengths[self.game])
 
+        # KataGo-style auxiliary targets per game (VP scores, city saturation, event ownership).
+        events_list = encoding.get("events") or [
+            k[6:] for k in encoding["keys"] if k.startswith("EVENT:")
+        ]
+        ev_index = {ev: i for i, ev in enumerate(events_list)}
+        self.num_events = len(events_list)
+        G = len(self.games)
+        P = int(encoding.get("numPlayers", 2))
+        game_pts = np.zeros((G, P), dtype=np.float32)
+        game_city = np.zeros((G, P), dtype=np.float32)
+        has_g_city = np.zeros(G, dtype=bool)
+        game_evs = np.zeros((G, P, self.num_events), dtype=np.float32)
+        has_g_evs = np.zeros(G, dtype=bool)
+        for g_idx, g in enumerate(self.games):
+            pts = g.get("points", [])
+            for p_i in range(min(P, len(pts))):
+                game_pts[g_idx, p_i] = float(pts[p_i]) / 70.0
+            cs = g.get("finalCitySpaces")
+            if cs is not None and len(cs) >= P:
+                has_g_city[g_idx] = True
+                for p_i in range(P):
+                    game_city[g_idx, p_i] = float(cs[p_i]) / 15.0
+            fe = g.get("finalEvents")
+            if fe is not None and len(fe) >= P and self.num_events > 0:
+                has_g_evs[g_idx] = True
+                for p_i in range(P):
+                    for ev_name in fe[p_i]:
+                        ei = ev_index.get(ev_name)
+                        if ei is not None:
+                            game_evs[g_idx, p_i, ei] = 1.0
+        opp_seat = (self.seat + 1) % P
+        self.aux_scores = np.stack(
+            [game_pts[self.game, self.seat], game_pts[self.game, opp_seat]], axis=1
+        )
+        self.aux_city = np.stack(
+            [game_city[self.game, self.seat], game_city[self.game, opp_seat]], axis=1
+        )
+        self.has_aux_city = has_g_city[self.game]
+        if self.num_events > 0:
+            self.aux_events = np.concatenate(
+                [game_evs[self.game, self.seat], game_evs[self.game, opp_seat]], axis=1
+            )
+        else:
+            self.aux_events = np.zeros((len(self.z), 0), dtype=np.float32)
+        self.has_aux_events = has_g_evs[self.game]
+
     def __len__(self):
         return len(self.z)
 
@@ -217,6 +263,11 @@ class Dataset:
             torch.from_numpy(has_melem).to(device),
             torch.from_numpy(np.asarray(z, dtype=np.float32)).to(device),
             torch.from_numpy(self.margin[idx] / 20.0).to(device),
+            torch.from_numpy(self.aux_scores[idx]).to(device),
+            torch.from_numpy(self.aux_city[idx]).to(device),
+            torch.from_numpy(self.has_aux_city[idx]).to(device),
+            torch.from_numpy(self.aux_events[idx]).to(device),
+            torch.from_numpy(self.has_aux_events[idx]).to(device),
         )
 
 
@@ -260,7 +311,7 @@ class ResBlock(nn.Module):
 
 
 class ResNet(nn.Module):
-    def __init__(self, state_dim, num_keys, num_mkeys, width=256, blocks=2, eps=1e-5):
+    def __init__(self, state_dim, num_keys, num_mkeys, width=256, blocks=2, num_events=20, eps=1e-5):
         super().__init__()
         self.width = width
         self.num_blocks = blocks
@@ -272,11 +323,17 @@ class ResNet(nn.Module):
         self.marginal = nn.Linear(width, num_mkeys)
         self.value = nn.Linear(width, 1)
         self.margin = nn.Linear(width, 1)
+        # Training-only KataGo auxiliary head: [myVP, oppVP, myCity, oppCity, meEvents..., oppEvents...]
+        self.aux_head = nn.Linear(width, 4 + 2 * num_events)
 
-    def forward(self, x):
+    def _trunk(self, x):
         h = F.relu(self.ln1(self.fc1(x)))
         for block in self.blocks:
             h = block(h)
+        return h
+
+    def forward(self, x):
+        h = self._trunk(x)
         return (
             self.policy(h),
             self.marginal(h),
@@ -284,9 +341,19 @@ class ResNet(nn.Module):
             self.margin(h).squeeze(-1),
         )
 
+    def forward_with_aux(self, x):
+        h = self._trunk(x)
+        return (
+            self.policy(h),
+            self.marginal(h),
+            torch.tanh(self.value(h)).squeeze(-1),
+            self.margin(h).squeeze(-1),
+            self.aux_head(h),
+        )
+
 
 class Net(nn.Module):
-    def __init__(self, state_dim, num_keys, num_mkeys, hidden=(256, 128)):
+    def __init__(self, state_dim, num_keys, num_mkeys, hidden=(256, 128), num_events=20):
         super().__init__()
         layers, width = [], state_dim
         for h in hidden:
@@ -297,10 +364,15 @@ class Net(nn.Module):
         self.marginal = nn.Linear(width, num_mkeys)
         self.value = nn.Linear(width, 1)
         self.margin = nn.Linear(width, 1)
+        self.aux_head = nn.Linear(width, 4 + 2 * num_events)
 
-    def forward(self, x):
+    def _trunk(self, x):
         for layer in self.trunk:
             x = F.relu(layer(x))
+        return x
+
+    def forward(self, x):
+        x = self._trunk(x)
         return (
             self.policy(x),
             self.marginal(x),
@@ -308,11 +380,25 @@ class Net(nn.Module):
             self.margin(x).squeeze(-1),
         )
 
+    def forward_with_aux(self, x):
+        x = self._trunk(x)
+        return (
+            self.policy(x),
+            self.marginal(x),
+            torch.tanh(self.value(x)).squeeze(-1),
+            self.margin(x).squeeze(-1),
+            self.aux_head(x),
+        )
+
 
 def build_net(args, encoding):
     state_dim = encoding["stateDim"]
     num_keys = len(encoding["keys"])
     num_mkeys = len(encoding["marginalKeys"])
+    events_list = encoding.get("events") or [
+        k[6:] for k in encoding["keys"] if k.startswith("EVENT:")
+    ]
+    num_events = len(events_list)
     if args.init:
         with open(args.init) as f:
             manifest = json.load(f)
@@ -323,14 +409,14 @@ def build_net(args, encoding):
         if has_res:
             width = manifest["layers"][0]["out"]
             blocks = sum(1 for l in manifest["layers"] if l.get("type") == "resblock")
-            return ResNet(state_dim, num_keys, num_mkeys, width=width, blocks=blocks)
+            return ResNet(state_dim, num_keys, num_mkeys, width=width, blocks=blocks, num_events=num_events)
         heads = set(manifest["heads"].values())
         hidden = tuple(l["out"] for l in manifest["layers"] if l["name"] not in heads)
-        return Net(state_dim, num_keys, num_mkeys, hidden)
+        return Net(state_dim, num_keys, num_mkeys, hidden, num_events=num_events)
     if args.arch == "resnet":
-        return ResNet(state_dim, num_keys, num_mkeys, width=args.width, blocks=args.blocks)
+        return ResNet(state_dim, num_keys, num_mkeys, width=args.width, blocks=args.blocks, num_events=num_events)
     hidden = tuple(int(h) for h in args.hidden.split(","))
-    return Net(state_dim, num_keys, num_mkeys, hidden)
+    return Net(state_dim, num_keys, num_mkeys, hidden, num_events=num_events)
 
 
 def json_default(o):
@@ -406,9 +492,12 @@ def export_model(net, encoding, out_dir, info, test_inputs=None):
         })
     params = np.concatenate(chunks).astype("<f4")
     params.tofile(os.path.join(out_dir, "model.bin"))
+    if hasattr(net, "aux_head"):
+        torch.save(net.aux_head.state_dict(), os.path.join(out_dir, "aux_head.pt"))
     manifest = {
         "format": MODEL_FORMAT,
         "version": 1,
+        **({"encodingProfile": encoding["encodingProfile"]} if encoding.get("encodingProfile") else {}),
         "numPlayers": encoding["numPlayers"],
         "stateDim": encoding["stateDim"],
         "keys": encoding["keys"],
@@ -497,6 +586,11 @@ def load_exported(net, manifest_path):
             if (spec["out"], spec["in"]) != tuple(head.weight.shape):
                 raise ValueError(f"{manifest_path}: layer {name} has another shape")
             _copy_linear(params, spec["offsetW"], spec["offsetB"], spec["in"], spec["out"], head)
+        aux_path = os.path.join(os.path.dirname(manifest_path), "aux_head.pt")
+        if hasattr(net, "aux_head") and os.path.exists(aux_path):
+            state = torch.load(aux_path, map_location=next(net.parameters()).device, weights_only=True)
+            if tuple(state["weight"].shape) == tuple(net.aux_head.weight.shape):
+                net.aux_head.load_state_dict(state)
     return manifest
 
 
@@ -512,9 +606,12 @@ def hidden_sizes_of(manifest_path):
 # ---------------------------------------------------------------------------
 
 
-def losses(net, batch, margin_weight, num_msizes=9):
-    x, mask, target, has_policy, mmask, mtarget, has_msize, has_melem, z, margin = batch
-    logits, mlogits, value, pred_margin = net(x)
+def losses(net, batch, margin_weight, aux_weight=0.0, num_msizes=9):
+    (
+        x, mask, target, has_policy, mmask, mtarget, has_msize, has_melem,
+        z, margin, aux_scores, aux_city, has_aux_city, aux_events, has_aux_events,
+    ) = batch
+    logits, mlogits, value, pred_margin, pred_aux = net.forward_with_aux(x)
     # Masked softmax over the legal primary keys.
     logp = torch.log_softmax(logits.masked_fill(~mask, -1e9), dim=1)
     ce_rows = -(target * logp).sum(dim=1)
@@ -539,8 +636,32 @@ def losses(net, batch, margin_weight, num_msizes=9):
     marginal_loss = 0.5 * size_loss + elem_loss
     value_loss = F.mse_loss(value, z)
     margin_loss = F.huber_loss(pred_margin, margin)
-    total = policy_loss + marginal_loss + value_loss + margin_weight * margin_loss
-    return total, policy_loss, marginal_loss, value_loss, margin_loss, logp, s_logp, e_logp, value
+
+    aux_loss = pred_margin.new_tensor(0.0)
+    if aux_weight > 0:
+        score_l = F.huber_loss(pred_aux[:, 0:2], aux_scores)
+        city_l = (
+            F.huber_loss(pred_aux[has_aux_city, 2:4], aux_city[has_aux_city])
+            if has_aux_city.any()
+            else score_l.new_tensor(0.0)
+        )
+        ev_l = (
+            F.binary_cross_entropy_with_logits(
+                pred_aux[has_aux_events, 4:], aux_events[has_aux_events]
+            )
+            if has_aux_events.any() and aux_events.shape[1] > 0
+            else score_l.new_tensor(0.0)
+        )
+        aux_loss = score_l + 0.5 * city_l + 0.5 * ev_l
+
+    total = (
+        policy_loss
+        + marginal_loss
+        + value_loss
+        + margin_weight * margin_loss
+        + aux_weight * aux_loss
+    )
+    return total, policy_loss, marginal_loss, value_loss, margin_loss, aux_loss, logp, s_logp, e_logp, value
 
 
 @torch.no_grad()
@@ -556,8 +677,11 @@ def evaluate(net, data, idx, device, batch_size=4096):
     for s in range(0, len(idx), batch_size):
         b = idx[s : s + batch_size]
         batch = data.batch(b, device)
-        x, mask, target, has_policy, mmask, mtarget, has_msize, has_melem, z, margin = batch
-        _, pl, mpl, vl, _, logp, s_logp, e_logp, value = losses(net, batch, 0.0, S)
+        (
+            x, mask, target, has_policy, mmask, mtarget, has_msize, has_melem,
+            z, margin, _, _, _, _, _,
+        ) = batch
+        _, pl, mpl, vl, _, _, logp, s_logp, e_logp, value = losses(net, batch, 0.0, 0.0, S)
         hp = has_policy.cpu().numpy()
         if hp.any():
             t = target[has_policy]
@@ -620,10 +744,20 @@ def split_by_game(data, holdout, rng):
     return np.where(~is_held)[0], np.where(is_held)[0]
 
 
+def resolve_device(name):
+    if name == "auto":
+        if hasattr(torch.backends, "mps") and torch.backends.mps.is_available():
+            return torch.device("mps")
+        if torch.cuda.is_available():
+            return torch.device("cuda")
+        return torch.device("cpu")
+    return torch.device(name)
+
+
 def train(args):
     torch.manual_seed(args.seed)
     rng = np.random.default_rng(args.seed)
-    device = torch.device(args.device)
+    device = resolve_device(args.device)
     files, num_games = select_files(args.data, args.window)
     if not files:
         sys.exit(f"No self-play files under {args.data}")
@@ -657,11 +791,13 @@ def train(args):
     if args.overfit:
         batch = data.batch(train_idx, device, args.q_weight, args.margin_blend)
         for steps in range(1, args.steps + 1):
-            total, pl, mpl, vl, ml, _, _, _, _ = losses(net, batch, args.margin_weight, S)
+            total, pl, mpl, vl, ml, al, _, _, _, _ = losses(
+                net, batch, args.margin_weight, args.aux_weight, S
+            )
             opt.zero_grad()
             total.backward()
             opt.step()
-        stats.append((pl.item(), mpl.item(), vl.item(), ml.item()))
+        stats.append((pl.item(), mpl.item(), vl.item(), ml.item(), al.item()))
     else:
         for epoch in range(args.epochs):
             perm = rng.permutation(train_idx)
@@ -669,28 +805,30 @@ def train(args):
                 b = perm[s : s + args.batch]
                 if len(b) < args.batch // 4 and s > 0:
                     break
-                total, pl, mpl, vl, ml, _, _, _, _ = losses(
+                total, pl, mpl, vl, ml, al, _, _, _, _ = losses(
                     net,
                     data.batch(b, device, args.q_weight, args.margin_blend),
                     args.margin_weight,
+                    args.aux_weight,
                     S,
                 )
                 opt.zero_grad()
                 total.backward()
                 opt.step()
                 steps += 1
-                stats.append((pl.item(), mpl.item(), vl.item(), ml.item()))
+                stats.append((pl.item(), mpl.item(), vl.item(), ml.item(), al.item()))
             n = max(1, len(stats) // (epoch + 1))
             recent = np.mean(stats[-n:], axis=0)
             print(f"epoch {epoch + 1}: {steps} steps, train policy CE {recent[0]:.3f} "
-                  f"marginal CE {recent[1]:.3f} value MSE {recent[2]:.3f} margin {recent[3]:.3f}")
+                  f"marginal CE {recent[1]:.3f} value MSE {recent[2]:.3f} "
+                  f"margin {recent[3]:.3f} aux {recent[4]:.3f}")
 
     after = evaluate(net, data, held_idx, device) if len(held_idx) else None
     metrics = {
         "positions": len(data), "games": num_games, "files": len(files),
         "trainPositions": int(len(train_idx)), "heldOutPositions": int(len(held_idx)),
         "steps": steps, "seconds": time.time() - start, "args": vars(args),
-        "train": dict(zip(["policyCE", "marginalCE", "valueMSE", "marginHuber"],
+        "train": dict(zip(["policyCE", "marginalCE", "valueMSE", "marginHuber", "auxLoss"],
                           np.mean(stats[-max(1, len(stats) // 10):], axis=0).tolist()))
         if stats else None,
         "heldOutBefore": before, "heldOut": after,
@@ -756,13 +894,15 @@ def main():
     p.add_argument("--lr", type=float, default=1e-3)
     p.add_argument("--wd", type=float, default=1e-4)
     p.add_argument("--margin-weight", type=float, default=0.5)
+    p.add_argument("--aux-weight", type=float, default=0.0,
+                   help="weight of training-only KataGo auxiliary heads (VP, city, events)")
     p.add_argument("--margin-blend", type=float, default=0.0,
                    help="blend z with tanh(margin/12) before q-weight mixing")
     p.add_argument("--q-weight", type=float, default=0.0,
                    help="value target = (1-q) z_shaped + q * root search value")
     p.add_argument("--holdout", type=float, default=0.05)
     p.add_argument("--seed", type=int, default=1)
-    p.add_argument("--device", default="cpu")
+    p.add_argument("--device", default="auto", help="auto (mps/cuda/cpu), mps, cuda, or cpu")
     p.add_argument("--tag", default=None, help="free-form label stored in the manifest")
     p.add_argument("--overfit", type=int, default=0)
     p.add_argument("--steps", type=int, default=200)

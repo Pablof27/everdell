@@ -3,11 +3,13 @@ import { GameState } from "../model/gameState";
 import { testInitialGameState } from "../model/testHelpers";
 import {
   CardName,
+  EventName,
   GameInputType,
   LocationName,
   ResourceType,
 } from "../model/types";
 import {
+  BASE2P_STATE_DIM,
   STATE_DIM,
   encodeState,
   encodeStateRaw,
@@ -208,5 +210,39 @@ describe("encodeState", () => {
     const xp = encodeStateRaw(pigeonState, 0);
     const optSlice = slice(xp, blockRange("decision.cardOptions"));
     expect(optSlice.reduce((a, b) => a + b, 0)).to.be(2);
+  });
+
+  it("base2p profile encodes slot budget, event race readiness, hand event completion and free chains", () => {
+    const bNames = featureNames(2, "base2p");
+    const bScales = featureScales(2, "base2p");
+    expect(BASE2P_STATE_DIM).to.be(816);
+    expect(bNames.length).to.be(BASE2P_STATE_DIM);
+    expect(bScales.length).to.be(BASE2P_STATE_DIM);
+
+    const gs = testInitialGameState({
+      cardsInHand: [CardName.HUSBAND, CardName.MINE, CardName.EVERTREE],
+      meadowCards: [CardName.KING],
+      specialEvents: [EventName.SPECIAL_TAX_RELIEF],
+    });
+    const [me, opp] = gs.players;
+    // Give me 3 Production cards (Farm, Twig Barge, Resin Refinery): 1 away from 4 PRODUCTION,
+    // and MINE in hand completes 4 PRODUCTION! Also Farm is unoccupied for Husband in hand.
+    me.addToCity(gs, CardName.FARM);
+    me.addToCity(gs, CardName.TWIG_BARGE);
+    me.addToCity(gs, CardName.RESIN_REFINERY);
+    // Give opponent Judge + Queen so opponent has eventProgress = 2 on Tax Relief.
+    opp.addToCity(gs, CardName.JUDGE);
+    opp.addToCity(gs, CardName.QUEEN);
+
+    const raw = encodeStateRaw(gs, 0, "base2p");
+    const atB = (name: string) => raw[bNames.indexOf(name)];
+    expect(atB("me.planning.freeCitySpaces")).to.be(12);
+    expect(atB("me.planning.typeProduction")).to.be(3);
+    expect(atB("me.planning.totalActionsLeft")).to.be(6); // 2 Winter + 4 future
+    expect(atB("me.eventProgress.4 PRODUCTION")).to.be(1);
+    expect(atB("me.handEventComplete.4 PRODUCTION")).to.be(1);
+    expect(atB("opp1.eventProgress.Tax Relief")).to.be(2);
+    expect(atB("me.handStats.freeCritterChains")).to.be(1); // Husband -> Farm
+    expect(atB("me.handStats.handProsperity")).to.be(1); // Evertree
   });
 });

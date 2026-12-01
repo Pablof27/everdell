@@ -1,0 +1,119 @@
+{
+ "positions": 386616,
+ "games": 3350,
+ "files": 588,
+ "trainPositions": 367151,
+ "heldOutPositions": 19465,
+ "steps": 1077,
+ "seconds": 18.535538911819458,
+ "args": {
+  "data": [
+   "data/az/run4/warm"
+  ],
+  "encoding": "data/az/run4/encoding.json",
+  "window": 0,
+  "out": "weights/az/run4/gen-000",
+  "init": null,
+  "arch": "resnet",
+  "width": 192,
+  "blocks": 3,
+  "hidden": "256,128",
+  "epochs": 3,
+  "batch": 1024,
+  "lr": 0.0008,
+  "wd": 0.0001,
+  "margin_weight": 0.5,
+  "aux_weight": 0.25,
+  "margin_blend": 0.25,
+  "q_weight": 0.2,
+  "holdout": 0.05,
+  "seed": 1,
+  "device": "mps",
+  "tag": "run4/warm",
+  "overfit": 0,
+  "steps": 200,
+  "random_init": false,
+  "export_fixture": null
+ },
+ "train": {
+  "policyCE": 1.2254749135436298,
+  "marginalCE": 1.4834620128168123,
+  "valueMSE": 0.18955259289696952,
+  "marginHuber": 0.07348099754792507,
+  "auxLoss": 0.09554390372516954
+ },
+ "heldOutBefore": {
+  "policyCE": 2.9950237653624465,
+  "policyKL": 2.816486473122085,
+  "marginalCE": 1.9874871620286148,
+  "marginalKL": 1.5908437153979147,
+  "valueMSE": 1.0716086465290264,
+  "valueSignAcc": 0.5068889356331511,
+  "endgameSignAcc": 0.5288957688338494,
+  "policyEntropy": 1.913911155074563,
+  "calibration": [
+   {
+    "v": "[-1.0,-0.6)",
+    "meanZ": 0.5333333333333333,
+    "n": 30
+   },
+   {
+    "v": "[-0.6,-0.2)",
+    "meanZ": -0.006812652068126521,
+    "n": 2055
+   },
+   {
+    "v": "[-0.2,0.2)",
+    "meanZ": 0.020351637764932564,
+    "n": 8304
+   },
+   {
+    "v": "[0.2,0.6)",
+    "meanZ": 0.017112557242709086,
+    "n": 8298
+   },
+   {
+    "v": "[0.6,1.0)",
+    "meanZ": -0.011568123393316195,
+    "n": 778
+   }
+  ]
+ },
+ "heldOut": {
+  "policyCE": 1.3229229688992779,
+  "policyKL": 1.144385676658916,
+  "marginalCE": 1.1710294405965214,
+  "marginalKL": 0.7743861060407138,
+  "valueMSE": 0.8945022641800989,
+  "valueSignAcc": 0.6603386621792176,
+  "endgameSignAcc": 0.814499484004128,
+  "policyEntropy": 1.3943052344046827,
+  "calibration": [
+   {
+    "v": "[-1.0,-0.6)",
+    "meanZ": -0.4794977437708456,
+    "n": 5097
+   },
+   {
+    "v": "[-0.6,-0.2)",
+    "meanZ": -0.13835031219191588,
+    "n": 3043
+   },
+   {
+    "v": "[-0.2,0.2)",
+    "meanZ": -0.02644466209598433,
+    "n": 3063
+   },
+   {
+    "v": "[0.2,0.6)",
+    "meanZ": 0.0958994708994709,
+    "n": 3024
+   },
+   {
+    "v": "[0.6,1.0)",
+    "meanZ": 0.5651011836578846,
+    "n": 5238
+   }
+  ]
+ }
+}

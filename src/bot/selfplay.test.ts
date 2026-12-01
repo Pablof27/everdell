@@ -7,7 +7,7 @@ import { createBot } from "./bot";
 import { MctsBot } from "./mctsBot";
 import { GreedyBot } from "./greedyBot";
 import { handTunedWeights } from "./evaluations";
-import { STATE_DIM } from "./encodeState";
+import { BASE2P_STATE_DIM, STATE_DIM } from "./encodeState";
 import {
   NUM_ACTION_KEYS,
   NUM_MARGINAL_KEYS,
@@ -149,6 +149,38 @@ describe("self-play", () => {
     const { header, positions } = decodeSelfPlayFile(fs.readFileSync(outFile));
     expect(positions.length).to.be(result.positions);
     expect(header.info.generation).to.be(1);
+    expect(Array.isArray(header.games[0].finalCitySpaces)).to.be(true);
+    expect(Array.isArray(header.games[0].finalEvents)).to.be(true);
     fs.rmSync(dir, { recursive: true });
+  });
+
+  it("supports base2p encoding profile and single-seat PFSP league recording", function () {
+    this.timeout(30000);
+    const rngA = createSeededRng(17);
+    const rngB = createSeededRng(23);
+    const primary = new GreedySelfPlayer(
+      new GreedyBot({ rng: rngA, weights: handTunedWeights() })
+    );
+    const opp = new GreedySelfPlayer(
+      new GreedyBot({ rng: rngB, weights: handTunedWeights() })
+    );
+    const game = playSelfPlayGame({
+      player: primary,
+      opponent: opp,
+      recordOpponent: false,
+      encodingProfile: "base2p",
+      seed: 9,
+    });
+    const expectedSeat = 9 % 2;
+    expect(game.positions.length > 0).to.be(true);
+    expect(game.positions.length < game.numMoves).to.be(true);
+    game.positions.forEach((pos) => {
+      expect(pos.seat).to.be(expectedSeat);
+      expect(pos.raw.length).to.be(BASE2P_STATE_DIM);
+    });
+    const bytes = encodeSelfPlayFile([game], { mode: "league" }, "base2p");
+    const { header } = decodeSelfPlayFile(bytes);
+    expect(header.stateDim).to.be(BASE2P_STATE_DIM);
+    expect(header.encodingHash).to.be(encodingHash(encodingInfo(2, "base2p")));
   });
 });

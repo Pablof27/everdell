@@ -1,0 +1,2 @@
+GREEDY:weights/run6/greedy-evolved.json
+AZ:weights/az/run3/gen-005:sims=180:gumbel=1

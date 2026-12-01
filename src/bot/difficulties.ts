@@ -7,7 +7,10 @@ export type BotDifficulty = {
   weightsFile?: string;
   // AZ: model directory under weights/.
   modelFile?: string;
-} & Pick<BotConfig, "simulations" | "determinizations" | "gumbel" | "ismcts">;
+} & Pick<
+  BotConfig,
+  "simulations" | "determinizations" | "gumbel" | "ismcts" | "adaptiveBudget"
+>;
 
 // The bot behind each difficulty of the game builder, easiest first. Point a
 // difficulty at a newly trained bot here; games already created keep theirs.
@@ -23,7 +26,7 @@ export const BOT_DIFFICULTIES: BotDifficulty[] = [
     botType: "GREEDY",
     weightsFile: "run6/greedy-evolved.json",
   },
-  // Gumbel AlphaZero + Single-Observer IS-MCTS over a Residual LayerNorm net (~0.35 s per move).
+  // Gumbel AlphaZero + Single-Observer IS-MCTS over a Residual LayerNorm net (~0.4 s per move).
   {
     name: "Expert",
     botType: "AZ",
@@ -32,5 +35,17 @@ export const BOT_DIFFICULTIES: BotDifficulty[] = [
     determinizations: 4,
     gumbel: true,
     ismcts: true,
+    adaptiveBudget: true,
+  },
+  // Deep tournament search with adaptive simulation budget (~1.1 s on critical turns).
+  {
+    name: "Grandmaster",
+    botType: "AZ",
+    modelFile: "az/grandmaster",
+    simulations: 350,
+    determinizations: 5,
+    gumbel: true,
+    ismcts: true,
+    adaptiveBudget: true,
   },
 ];

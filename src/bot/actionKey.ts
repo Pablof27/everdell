@@ -22,6 +22,12 @@ import {
   getPaymentForCardOptions,
   isSacrificePlayedCardsMove,
 } from "./legalMoves";
+import {
+  BASE_CARDS,
+  BASE_EVENTS,
+  BASE_LOCATIONS,
+  EncodingProfile,
+} from "./encodeState";
 
 const MAX_GENERIC_OPTIONS = 8;
 const MAX_PAYMENT_VARIANTS = 4;
@@ -34,10 +40,15 @@ const EVENTS = Object.values(EventName);
 
 const range = (n: number) => Array.from({ length: n }, (_, i) => i);
 
-const workerPlacementKeys = (prefix: string) => [
-  ...LOCATIONS.map((l) => `${prefix}:${l}`),
-  ...CARDS.map((c) => `${prefix}CARD:${c}`),
-  ...EVENTS.map((e) => `${prefix}EVENT:${e}`),
+const workerPlacementKeys = (
+  prefix: string,
+  locs: readonly LocationName[] = LOCATIONS,
+  cards: readonly CardName[] = CARDS,
+  events: readonly EventName[] = EVENTS
+) => [
+  ...locs.map((l) => `${prefix}:${l}`),
+  ...cards.map((c) => `${prefix}CARD:${c}`),
+  ...events.map((e) => `${prefix}EVENT:${e}`),
   `${prefix}:none`,
 ];
 
@@ -69,11 +80,42 @@ export const ACTION_KEYS: readonly string[] = [
   ...range(NUM_STATION_TILES).map((i) => `TILE:${i}`),
 ];
 
+export const BASE2P_ACTION_KEYS: readonly string[] = [
+  ...BASE_CARDS.map((c) => `PLAY:${c}`),
+  ...BASE_LOCATIONS.map((l) => `LOC:${l}`),
+  ...BASE_CARDS.flatMap((c) => [`VISIT:${c}:own`, `VISIT:${c}:opp`]),
+  ...BASE_EVENTS.map((e) => `EVENT:${e}`),
+  "PREPARE",
+  "END",
+  "PLAYER:1",
+  "PLAYER:none",
+  ...BASE_LOCATIONS.map((l) => `SLOC:${l}`),
+  ...range(MAX_GENERIC_OPTIONS).map((i) => `OPT:${i}`),
+  ...workerPlacementKeys("WP", BASE_LOCATIONS, BASE_CARDS, BASE_EVENTS),
+  ...range(MAX_PAYMENT_VARIANTS).map((i) => `PAYVARIANT:${i}`),
+];
+
 export const NUM_ACTION_KEYS = ACTION_KEYS.length;
 
 export const ACTION_KEY_INDEX: ReadonlyMap<string, number> = new Map(
   ACTION_KEYS.map((key, idx) => [key, idx])
 );
+
+export const BASE2P_ACTION_KEY_INDEX: ReadonlyMap<string, number> = new Map(
+  BASE2P_ACTION_KEYS.map((key, idx) => [key, idx])
+);
+
+export function actionKeysForProfile(
+  profile: EncodingProfile = "full"
+): readonly string[] {
+  return profile === "base2p" ? BASE2P_ACTION_KEYS : ACTION_KEYS;
+}
+
+export function actionKeyIndexForProfile(
+  profile: EncodingProfile = "full"
+): ReadonlyMap<string, number> {
+  return profile === "base2p" ? BASE2P_ACTION_KEY_INDEX : ACTION_KEY_INDEX;
+}
 
 function workerPlacementKey(
   prefix: string,
@@ -188,10 +230,12 @@ export function actionKey(
 // actionKey() restricted to the vocabulary (anything else counts as unkeyed).
 export function vocabularyKey(
   gameState: GameState,
-  move: GameInput
+  move: GameInput,
+  profile: EncodingProfile = "full"
 ): string | null {
   const key = actionKey(gameState, move);
-  return key !== null && ACTION_KEY_INDEX.has(key) ? key : null;
+  const table = actionKeyIndexForProfile(profile);
+  return key !== null && table.has(key) ? key : null;
 }
 
 // ---------------------------------------------------------------------------
@@ -219,11 +263,37 @@ export const MARGINAL_KEYS: readonly string[] = [
   ...MARGINAL_RESOURCES.map((r) => `SPEND:${r}`),
 ];
 
+export const BASE2P_MARGINAL_KEYS: readonly string[] = [
+  ...range(NUM_MARGINAL_SIZES).map((i) => `SIZE:${i}`),
+  ...BASE_CARDS.map((c) => `PICK:${c}`),
+  ...BASE_CARDS.map((c) => `GIVE:${c}`),
+  ...BASE_CARDS.map((c) => `DROP:${c}`),
+  ...BASE_CARDS.map((c) => `ACTIVATE:${c}`),
+  ...MARGINAL_RESOURCES.map((r) => `GAIN:${r}`),
+  ...MARGINAL_RESOURCES.map((r) => `SPEND:${r}`),
+];
+
 export const NUM_MARGINAL_KEYS = MARGINAL_KEYS.length;
 
 export const MARGINAL_KEY_INDEX: ReadonlyMap<string, number> = new Map(
   MARGINAL_KEYS.map((key, idx) => [key, idx])
 );
+
+export const BASE2P_MARGINAL_KEY_INDEX: ReadonlyMap<string, number> = new Map(
+  BASE2P_MARGINAL_KEYS.map((key, idx) => [key, idx])
+);
+
+export function marginalKeysForProfile(
+  profile: EncodingProfile = "full"
+): readonly string[] {
+  return profile === "base2p" ? BASE2P_MARGINAL_KEYS : MARGINAL_KEYS;
+}
+
+export function marginalKeyIndexForProfile(
+  profile: EncodingProfile = "full"
+): ReadonlyMap<string, number> {
+  return profile === "base2p" ? BASE2P_MARGINAL_KEY_INDEX : MARGINAL_KEY_INDEX;
+}
 
 export type MarginalMove = {
   // Index in 0..NUM_MARGINAL_SIZES-1 ("SIZE:0" .. "SIZE:8").
@@ -232,14 +302,17 @@ export type MarginalMove = {
   elemWeights: [number, number][];
 };
 
-function packElemWeights(rawKeys: string[]): [number, number][] {
+function packElemWeights(
+  rawKeys: string[],
+  table: ReadonlyMap<string, number>
+): [number, number][] {
   if (rawKeys.length === 0) {
     return [];
   }
   const counts = new Map<number, number>();
   let valid = 0;
   for (const key of rawKeys) {
-    const idx = MARGINAL_KEY_INDEX.get(key);
+    const idx = table.get(key);
     if (idx !== undefined) {
       counts.set(idx, (counts.get(idx) || 0) + 1);
       valid++;
@@ -261,15 +334,20 @@ function packElemWeights(rawKeys: string[]): [number, number][] {
  */
 export function marginalMove(
   _gameState: GameState,
-  move: GameInput
+  move: GameInput,
+  profile: EncodingProfile = "full"
 ): MarginalMove | null {
+  const table = marginalKeyIndexForProfile(profile);
   switch (move.inputType) {
     case GameInputType.DISCARD_CARDS: {
       const cards = move.clientOptions.cardsToDiscard;
       const sizeKey = Math.min(NUM_MARGINAL_SIZES - 1, cards.length);
       return {
         sizeKey,
-        elemWeights: packElemWeights(cards.map((c) => `DROP:${c}`)),
+        elemWeights: packElemWeights(
+          cards.map((c) => `DROP:${c}`),
+          table
+        ),
       };
     }
     case GameInputType.SELECT_CARDS: {
@@ -282,7 +360,10 @@ export function marginalMove(
       const sizeKey = Math.min(NUM_MARGINAL_SIZES - 1, cards.length);
       return {
         sizeKey,
-        elemWeights: packElemWeights(cards.map((c) => `${prefix}:${c}`)),
+        elemWeights: packElemWeights(
+          cards.map((c) => `${prefix}:${c}`),
+          table
+        ),
       };
     }
     case GameInputType.SELECT_CARDS_WITH_SOURCE: {
@@ -293,18 +374,24 @@ export function marginalMove(
         elemWeights: packElemWeights(
           items.map((it) =>
             it === "FROM_DECK" ? "PICK:FROM_DECK" : `PICK:${it.card}`
-          )
+          ),
+          table
         ),
       };
     }
     case GameInputType.SELECT_PLAYED_CARDS: {
       const items = move.clientOptions.selectedCards;
-      const prefix = isSacrificePlayedCardsMove(move) ? "DROP" : "PICK";
+      const prefix = isSacrificePlayedCardsMove(move)
+        ? "DROP"
+        : profile === "base2p"
+        ? "ACTIVATE"
+        : "PICK";
       const sizeKey = Math.min(NUM_MARGINAL_SIZES - 1, items.length);
       return {
         sizeKey,
         elemWeights: packElemWeights(
-          items.map((it) => `${prefix}:${it.cardName}`)
+          items.map((it) => `${prefix}:${it.cardName}`),
+          table
         ),
       };
     }
@@ -325,7 +412,7 @@ export function marginalMove(
       const sizeKey = Math.min(NUM_MARGINAL_SIZES - 1, total);
       return {
         sizeKey,
-        elemWeights: packElemWeights(expanded),
+        elemWeights: packElemWeights(expanded, table),
       };
     }
     default:
@@ -344,17 +431,21 @@ const SCARCITY_PENALTY: Record<string, number> = {
  * Marginal key indices (`DROP:<card>`, `SPEND:<res>`) consulted when ranking
  * multiple `PLAY_CARD` payment variants sharing `PLAY:<card>`.
  */
-export function paymentVariantMarginalKeys(move: GameInputPlayCard): number[] {
+export function paymentVariantMarginalKeys(
+  move: GameInputPlayCard,
+  profile: EncodingProfile = "full"
+): number[] {
+  const table = marginalKeyIndexForProfile(profile);
   const out: number[] = [];
   const p = move.clientOptions.paymentOptions;
   if (p.cardToDungeon) {
-    const k = MARGINAL_KEY_INDEX.get(`DROP:${p.cardToDungeon}`);
+    const k = table.get(`DROP:${p.cardToDungeon}`);
     if (k !== undefined) {
       out.push(k);
     }
   }
   if (p.cardToUse) {
-    const k = MARGINAL_KEY_INDEX.get(`DROP:${p.cardToUse}`);
+    const k = table.get(`DROP:${p.cardToUse}`);
     if (k !== undefined) {
       out.push(k);
     }
@@ -362,7 +453,7 @@ export function paymentVariantMarginalKeys(move: GameInputPlayCard): number[] {
   if (p.resources) {
     for (const r of MARGINAL_RESOURCES) {
       if ((p.resources[r] || 0) > 0) {
-        const k = MARGINAL_KEY_INDEX.get(`SPEND:${r}`);
+        const k = table.get(`SPEND:${r}`);
         if (k !== undefined) {
           out.push(k);
         }
@@ -379,11 +470,13 @@ export function paymentVariantMarginalKeys(move: GameInputPlayCard): number[] {
 export function paymentVariantLogit(
   gameState: GameState,
   move: GameInputPlayCard,
-  getMarginalLogit: (mIdx: number) => number
+  getMarginalLogit: (mIdx: number) => number,
+  profile: EncodingProfile = "full"
 ): number {
   if (!move.clientOptions.card) {
     return 0;
   }
+  const table = marginalKeyIndexForProfile(profile);
   const player = gameState.getActivePlayer();
   const card = Card.fromName(move.clientOptions.card);
   const p = move.clientOptions.paymentOptions;
@@ -409,7 +502,7 @@ export function paymentVariantLogit(
       const cnt = p.resources[r] || 0;
       if (cnt > 0) {
         resourcesPaid += cnt;
-        const mIdx = MARGINAL_KEY_INDEX.get(`SPEND:${r}`);
+        const mIdx = table.get(`SPEND:${r}`);
         if (mIdx !== undefined) {
           spendLogitSum += cnt * getMarginalLogit(mIdx);
         }
@@ -438,7 +531,7 @@ export function paymentVariantLogit(
 
   if (p.cardToDungeon) {
     const victim = Card.fromName(p.cardToDungeon);
-    const dropIdx = MARGINAL_KEY_INDEX.get(`DROP:${p.cardToDungeon}`);
+    const dropIdx = table.get(`DROP:${p.cardToDungeon}`);
     const dropLogit = dropIdx !== undefined ? getMarginalLogit(dropIdx) : 0;
     const saved = Math.max(0, baseCost - resourcesPaid);
     score +=

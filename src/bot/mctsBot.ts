@@ -1,7 +1,13 @@
 // A Bot that searches with MCTS on K determinizations of the hidden
 // information and plays the most visited move (MCTS_V and AZ).
 import { GameState } from "../model/gameState";
-import { CardName, EventName, GameInput, GameInputType } from "../model/types";
+import {
+  CardName,
+  EventName,
+  GameInput,
+  GameInputType,
+  Season,
+} from "../model/types";
 import { Rng, random, withRng } from "../model/random";
 import { Bot } from "./bot";
 import {
@@ -9,7 +15,7 @@ import {
   determinize,
   inferKnownOpponentCards,
 } from "./determinize";
-import { encodeStateRaw } from "./encodeState";
+import { EncodingProfile, encodeStateRaw } from "./encodeState";
 import {
   IsNode,
   moveSignature,
@@ -36,6 +42,8 @@ export type MctsBotOptions = {
   reuseTree?: boolean;
   gumbel?: boolean;
   ismcts?: boolean;
+  adaptiveBudget?: boolean;
+  encodingProfile?: EncodingProfile;
   maxPerInput?: number;
 };
 
@@ -84,6 +92,34 @@ function sameUint8(a: Uint8Array, b: Uint8Array): boolean {
   return true;
 }
 
+export function adaptiveSimulations(
+  baseSimulations: number,
+  gameState: GameState,
+  numLegalMoves: number
+): number {
+  if (numLegalMoves <= 2) {
+    return Math.max(16, Math.round(baseSimulations * 0.45));
+  }
+  const active = gameState.getActivePlayer();
+  const isMainTurn = gameState.pendingGameInputs.length === 0;
+  if (numLegalMoves <= 4) {
+    return Math.max(24, Math.round(baseSimulations * 0.65));
+  }
+  if (numLegalMoves <= 8) {
+    return Math.round(
+      baseSimulations *
+        (active.currentSeason === Season.AUTUMN &&
+        active.numAvailableWorkers === 0
+          ? 0.8
+          : 0.95)
+    );
+  }
+  if (numLegalMoves >= 16) {
+    return Math.round(baseSimulations * (isMainTurn ? 1.5 : 1.35));
+  }
+  return Math.round(baseSimulations * 1.25);
+}
+
 export class MctsBot implements Bot {
   readonly name: string;
   private readonly rng: Rng;
@@ -96,6 +132,8 @@ export class MctsBot implements Bot {
   private readonly reuseTree: boolean;
   private readonly gumbel: boolean;
   private readonly ismcts: boolean;
+  private readonly adaptiveBudget: boolean;
+  private readonly encodingProfile: EncodingProfile;
   private readonly maxPerInput: number;
   private prevRoots: MctsNode<GameState, GameInput>[] = [];
   private prevIsChildren: Map<string, IsNode>[] = [];
@@ -114,6 +152,8 @@ export class MctsBot implements Bot {
     reuseTree = true,
     gumbel = false,
     ismcts = false,
+    adaptiveBudget = false,
+    encodingProfile = "full",
     maxPerInput = SEARCH_MAX_PER_INPUT,
   }: MctsBotOptions) {
     this.name = name;
@@ -127,6 +167,8 @@ export class MctsBot implements Bot {
     this.reuseTree = reuseTree;
     this.gumbel = gumbel;
     this.ismcts = ismcts;
+    this.adaptiveBudget = adaptiveBudget;
+    this.encodingProfile = encodingProfile;
     this.maxPerInput = maxPerInput;
   }
 
@@ -151,7 +193,12 @@ export class MctsBot implements Bot {
       ) {
         continue;
       }
-      if (!sameUint8(encodeStateRaw(child.state, seat), targetObs)) {
+      if (
+        !sameUint8(
+          encodeStateRaw(child.state, seat, this.encodingProfile),
+          targetObs
+        )
+      ) {
         continue;
       }
       let actionsMatch = true;
@@ -249,7 +296,7 @@ export class MctsBot implements Bot {
             gameState,
             me,
             seat,
-            encodeStateRaw(gameState, seat)
+            encodeStateRaw(gameState, seat, this.encodingProfile)
           );
           const nextMap = cand?.edges.get(moveSignature(legalMoves[0]))
             ?.childrenByObs;
@@ -275,7 +322,9 @@ export class MctsBot implements Bot {
     overrides: SearchOverrides = {}
   ): MctsSearch {
     const {
-      simulations = this.simulations,
+      simulations = this.adaptiveBudget
+        ? adaptiveSimulations(this.simulations, gameState, legalMoves.length)
+        : this.simulations,
       determinizations = this.determinizations,
       dirichletAlpha,
       dirichletEpsilon,
@@ -306,7 +355,7 @@ export class MctsBot implements Bot {
               gameState,
               me,
               player,
-              encodeStateRaw(gameState, player)
+              encodeStateRaw(gameState, player, this.encodingProfile)
             )
           : undefined;
       if (reusableIsNode) {
@@ -321,6 +370,7 @@ export class MctsBot implements Bot {
             new EverdellSearchGame(s, {
               rng: this.rng,
               maxPerInput: this.maxPerInput,
+              encodingProfile: this.encodingProfile,
             }),
           this.evaluator,
           {
@@ -328,6 +378,7 @@ export class MctsBot implements Bot {
             simulations: totalSims,
             numWorlds,
             reuseIsNode: reusableIsNode,
+            encodingProfile: this.encodingProfile,
             cPuct: this.cPuct,
             fpuValue: this.fpuValue,
             fpuReduction: this.fpuReduction,
@@ -377,7 +428,7 @@ export class MctsBot implements Bot {
 
     const targetObs =
       this.reuseTree && this.prevRoots.length > 0 && player >= 0
-        ? encodeStateRaw(gameState, player)
+        ? encodeStateRaw(gameState, player, this.encodingProfile)
         : null;
     const legalJson = targetObs ? legalMoves.map((m) => JSON.stringify(m)) : [];
     const nextRoots: MctsNode<GameState, GameInput>[] = [];
@@ -404,6 +455,7 @@ export class MctsBot implements Bot {
         const game = new EverdellSearchGame(root, {
           rng: this.rng,
           maxPerInput: this.maxPerInput,
+          encodingProfile: this.encodingProfile,
         });
         const result = runMcts(game, this.evaluator, root, {
           simulations,

@@ -6,8 +6,8 @@ import { BOT_DIFFICULTIES } from "./difficulties";
 import { Weights, weightsFromJSON } from "./evaluations";
 import type { CreateBotOptions } from "./bot";
 import { isModelManifest, loadModel } from "./modelFiles";
-import { ACTION_KEYS, MARGINAL_KEYS } from "./actionKey";
-import { featureScales, stateDim } from "./encodeState";
+import { actionKeysForProfile, marginalKeysForProfile } from "./actionKey";
+import { EncodingProfile, featureScales, stateDim } from "./encodeState";
 
 const WEIGHTS_DIR = path.join(process.cwd(), "weights");
 
@@ -120,13 +120,15 @@ export function resolveBotChoice(choice: BotChoice): ResolvedBot {
       determinizations,
       gumbel,
       ismcts,
+      adaptiveBudget,
     } = config;
     const bot = resolveBotChoice({ botType, weightsFile, modelFile });
     if (
       simulations !== undefined ||
       determinizations !== undefined ||
       gumbel !== undefined ||
-      ismcts !== undefined
+      ismcts !== undefined ||
+      adaptiveBudget !== undefined
     ) {
       bot.botConfig = {
         ...bot.botConfig,
@@ -134,6 +136,7 @@ export function resolveBotChoice(choice: BotChoice): ResolvedBot {
         ...(determinizations !== undefined ? { determinizations } : {}),
         ...(gumbel !== undefined ? { gumbel } : {}),
         ...(ismcts !== undefined ? { ismcts } : {}),
+        ...(adaptiveBudget !== undefined ? { adaptiveBudget } : {}),
       };
     }
     return bot;
@@ -194,20 +197,24 @@ function isUsableModel(manifestFile: string): boolean {
     if (!isModelManifest(json)) {
       return false;
     }
-    const scales = featureScales(json.numPlayers);
+    const profile: EncodingProfile =
+      json.encodingProfile === "base2p" ? "base2p" : "full";
+    const expectedKeys = actionKeysForProfile(profile);
+    const expectedMKeys = marginalKeysForProfile(profile);
+    const scales = featureScales(json.numPlayers, profile);
     const marginalOk =
       !json.marginalKeys ||
-      (json.marginalKeys.length === MARGINAL_KEYS.length &&
+      (json.marginalKeys.length === expectedMKeys.length &&
         json.marginalKeys.every(
-          (k: string, i: number) => k === MARGINAL_KEYS[i]
+          (k: string, i: number) => k === expectedMKeys[i]
         ));
     return (
-      json.stateDim === stateDim(json.numPlayers) &&
+      json.stateDim === stateDim(json.numPlayers, profile) &&
       Array.isArray(json.scales) &&
       json.scales.length === scales.length &&
       json.scales.every((s: number, i: number) => s === scales[i]) &&
-      json.keys.length === ACTION_KEYS.length &&
-      json.keys.every((k: string, i: number) => k === ACTION_KEYS[i]) &&
+      json.keys.length === expectedKeys.length &&
+      json.keys.every((k: string, i: number) => k === expectedKeys[i]) &&
       marginalOk
     );
   } catch (e) {
@@ -234,6 +241,7 @@ export function botConfigOptions(
     determinizations: config.determinizations,
     gumbel: config.gumbel,
     ismcts: config.ismcts,
+    adaptiveBudget: config.adaptiveBudget,
     model: config.modelFile
       ? loadModel(modelManifestFile(config.modelFile))
       : undefined,

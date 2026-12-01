@@ -11,6 +11,7 @@ import { BotSpec, botFromSpec, loadWeights } from "./botSpecs";
 import { MctsBot } from "./mctsBot";
 import { GreedyBot } from "./greedyBot";
 import { handTunedWeights } from "./evaluations";
+import { EncodingProfile } from "./encodeState";
 import {
   GameRecord,
   GreedySelfPlayer,
@@ -25,6 +26,10 @@ export type SelfPlayJob = {
   type: "selfplay";
   // AZ or MCTS_V (searched moves and visit targets), or GREEDY (warm start).
   spec: BotSpec;
+  // Optional league opponents for Prioritized Fictitious Self-Play (PFSP).
+  opponentSpecs?: BotSpec[];
+  leagueProb?: number;
+  encodingProfile?: EncodingProfile;
   // One game per seed.
   seeds: number[];
   botSeed: number;
@@ -51,33 +56,72 @@ export type SelfPlayResult = {
 export type WorkerJob = MatchJob | SelfPlayJob;
 export type WorkerResult = MatchResult | SelfPlayResult;
 
-function selfPlayer(job: SelfPlayJob): SelfPlayer {
-  const rng = createSeededRng(job.botSeed);
-  if (job.spec.botType === "GREEDY") {
-    const weights = job.spec.weightsFile
-      ? loadWeights(job.spec.weightsFile)
+function buildSelfPlayer(
+  spec: BotSpec,
+  rng: () => number,
+  search: MctsSelfPlayOptions,
+  greedyTemperature = 0
+): SelfPlayer {
+  if (spec.botType === "GREEDY") {
+    const weights = spec.weightsFile
+      ? loadWeights(spec.weightsFile)
       : handTunedWeights();
     return new GreedySelfPlayer(
       new GreedyBot({ rng, weights, numDeterminizations: 1 }),
-      job.greedyTemperature ?? 0
+      greedyTemperature
     );
   }
-  const bot = botFromSpec(job.spec, rng);
+  const bot = botFromSpec(spec, rng);
   if (!(bot instanceof MctsBot)) {
     throw new Error(`Self-play needs an AZ, MCTS_V or GREEDY bot`);
   }
-  return new MctsSelfPlayer(bot, rng, job.search);
+  return new MctsSelfPlayer(bot, rng, search);
 }
 
 export function playSelfPlayBatch(job: SelfPlayJob): SelfPlayResult {
   const start = Date.now();
-  const player = selfPlayer(job);
+  const rng = createSeededRng(job.botSeed);
+  const player = buildSelfPlayer(
+    job.spec,
+    rng,
+    job.search,
+    job.greedyTemperature ?? 0
+  );
+  const oppPlayers =
+    job.opponentSpecs &&
+    job.opponentSpecs.length > 0 &&
+    (job.leagueProb || 0) > 0
+      ? job.opponentSpecs.map((os) =>
+          buildSelfPlayer(
+            os,
+            rng,
+            {
+              ...job.search,
+              simulations: job.search.fastSimulations ?? 48,
+              fullSearchProb: 0,
+            },
+            0.5
+          )
+        )
+      : [];
+  const profile = job.encodingProfile ?? "full";
   const games: GameRecord[] = [];
   let failedGames = 0;
   job.seeds.forEach((seed) => {
     try {
+      const useOpp =
+        oppPlayers.length > 0 && rng() < (job.leagueProb ?? 0)
+          ? oppPlayers[Math.floor(rng() * oppPlayers.length)]
+          : undefined;
       games.push(
-        playSelfPlayGame({ player, seed, gameOptions: job.gameOptions })
+        playSelfPlayGame({
+          player,
+          opponent: useOpp,
+          recordOpponent: false,
+          encodingProfile: profile,
+          seed,
+          gameOptions: job.gameOptions,
+        })
       );
     } catch (err) {
       failedGames++;
@@ -89,11 +133,15 @@ export function playSelfPlayBatch(job: SelfPlayJob): SelfPlayResult {
   });
   let file: string | null = null;
   if (games.length > 0) {
-    const bytes = encodeSelfPlayFile(games, {
-      ...job.info,
-      spec: job.spec,
-      search: job.search,
-    });
+    const bytes = encodeSelfPlayFile(
+      games,
+      {
+        ...job.info,
+        spec: job.spec,
+        search: job.search,
+      },
+      profile
+    );
     fs.mkdirSync(path.dirname(job.outFile), { recursive: true });
     fs.writeFileSync(job.outFile + ".tmp", bytes);
     fs.renameSync(job.outFile + ".tmp", job.outFile);

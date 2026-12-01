@@ -19,7 +19,7 @@ import {
   linearValues,
   terminalValues,
 } from "./everdellGame";
-import { MctsBot, pickMove } from "./mctsBot";
+import { MctsBot, adaptiveSimulations, pickMove } from "./mctsBot";
 import { viewerObservationKey } from "./ismcts";
 import { evaluate, handTunedWeights } from "./evaluations";
 import { randomPlayPositions } from "./botTestHelpers";
@@ -378,5 +378,23 @@ describe("MCTS on Everdell", () => {
     const nextGs = gsWild.next(cloneDeep(rootMoves[wildIdx]), true, true);
     const subMoves = game.legalActions(nextGs);
     expect(isBot.search(nextGs, subMoves).reusedTrees).to.be(1);
+
+    // Adaptive budget allocates fewer simulations to narrow choices and more to wide turns.
+    expect(adaptiveSimulations(200, gsWild, 2)).to.be(90);
+    expect(adaptiveSimulations(200, gsWild, 18)).to.be(300);
+    const adapBot = new MctsBot({
+      rng: createSeededRng(43),
+      evaluator: new LinearEvaluator(handTunedWeights()),
+      simulations: 40,
+      determinizations: 2,
+      ismcts: true,
+      adaptiveBudget: true,
+    });
+    const narrow = adapBot.search(gsWild, rootMoves.slice(0, 2));
+    const wide = adapBot.search(gsWild, rootMoves);
+    expect(
+      wide.visits.reduce((a, b) => a + b, 0) >
+        narrow.visits.reduce((a, b) => a + b, 0)
+    ).to.be(true);
   });
 });

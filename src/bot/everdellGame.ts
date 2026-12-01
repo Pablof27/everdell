@@ -7,6 +7,7 @@ import { Rng, random } from "../model/random";
 import { Evaluation, Evaluator, SearchGame } from "./mcts";
 import { getLegalMoves } from "./legalMoves";
 import { vocabularyKey } from "./actionKey";
+import { EncodingProfile } from "./encodeState";
 import { Weights, evaluate } from "./evaluations";
 import { GreedyBot } from "./greedyBot";
 
@@ -23,18 +24,21 @@ export class EverdellSearchGame implements SearchGame<GameState, GameInput> {
   private readonly seatByPlayerId: Record<string, number> = {};
   private readonly rng: Rng;
   private readonly maxPerInput: number;
+  private readonly encodingProfile: EncodingProfile;
 
   constructor(
     root: GameState,
     {
       rng,
       maxPerInput = SEARCH_MAX_PER_INPUT,
-    }: { rng: Rng; maxPerInput?: number }
+      encodingProfile = "full",
+    }: { rng: Rng; maxPerInput?: number; encodingProfile?: EncodingProfile }
   ) {
     this.numPlayers = root.players.length;
     root.players.forEach((p, seat) => (this.seatByPlayerId[p.playerId] = seat));
     this.rng = rng;
     this.maxPerInput = maxPerInput;
+    this.encodingProfile = encodingProfile;
   }
 
   playerToMove(s: GameState): number {
@@ -62,7 +66,7 @@ export class EverdellSearchGame implements SearchGame<GameState, GameInput> {
   }
 
   actionKey(s: GameState, a: GameInput): string | null {
-    return vocabularyKey(s, a);
+    return vocabularyKey(s, a, this.encodingProfile);
   }
 }
 

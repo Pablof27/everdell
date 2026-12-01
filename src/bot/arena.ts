@@ -217,6 +217,9 @@ export type ArenaBotSpec = {
   // MCTS_V / AZ search settings, and the AZ network.
   simulations?: number;
   determinizations?: number;
+  gumbel?: boolean;
+  ismcts?: boolean;
+  adaptiveBudget?: boolean;
   model?: AzModel | null;
 };
 
@@ -224,13 +227,29 @@ export type ArenaBotSpec = {
 // same arena in the CLI and in the arena page.
 export function createArenaBots(specs: ArenaBotSpec[], seed: number): Bot[] {
   return specs.map(
-    ({ botType, weights, name, simulations, determinizations, model }, idx) =>
+    (
+      {
+        botType,
+        weights,
+        name,
+        simulations,
+        determinizations,
+        gumbel,
+        ismcts,
+        adaptiveBudget,
+        model,
+      },
+      idx
+    ) =>
       createBot(botType, {
         name,
         rng: createSeededRng(seed * 1000 + idx),
         weights: weights || undefined,
         simulations,
         determinizations,
+        gumbel,
+        ismcts,
+        adaptiveBudget,
         model: model || undefined,
       })
   );

@@ -39,6 +39,7 @@ export type BotSpec = {
   priorTemperature?: number;
   gumbel?: boolean;
   ismcts?: boolean;
+  adaptiveBudget?: boolean;
 };
 
 const NUMERIC_KEYS: Record<string, keyof BotSpec> = {
@@ -91,6 +92,8 @@ export function parseBotSpec(text: string): BotSpec {
       spec.gumbel = value === "1" || value === "true";
     } else if (key === "ismcts") {
       spec.ismcts = value === "1" || value === "true";
+    } else if (key === "adaptive") {
+      spec.adaptiveBudget = value === "1" || value === "true";
     } else if (NUMERIC_KEYS[key]) {
       const num = Number(value);
       if (!Number.isFinite(num)) {
@@ -136,6 +139,9 @@ export function formatBotSpec(spec: BotSpec): string {
   }
   if (spec.ismcts !== undefined) {
     parts.push(`ismcts=${spec.ismcts ? 1 : 0}`);
+  }
+  if (spec.adaptiveBudget !== undefined) {
+    parts.push(`adaptive=${spec.adaptiveBudget ? 1 : 0}`);
   }
   return parts.join(":");
 }
