@@ -1,0 +1,119 @@
+{
+ "positions": 255566,
+ "games": 2600,
+ "files": 652,
+ "trainPositions": 242883,
+ "heldOutPositions": 12683,
+ "steps": 474,
+ "seconds": 7.542350769042969,
+ "args": {
+  "data": [
+   "data/az/run4"
+  ],
+  "encoding": "data/az/run4/encoding.json",
+  "window": 2600,
+  "out": "weights/az/run4/gen-012",
+  "init": "weights/az/run4/gen-011/model.json",
+  "arch": "resnet",
+  "width": 256,
+  "blocks": 2,
+  "hidden": "256,128",
+  "epochs": 2,
+  "batch": 1024,
+  "lr": 0.000199,
+  "wd": 0.0001,
+  "margin_weight": 0.5,
+  "aux_weight": 0.25,
+  "margin_blend": 0.25,
+  "q_weight": 0.2,
+  "holdout": 0.05,
+  "seed": 13,
+  "device": "mps",
+  "tag": "run4/gen-012",
+  "overfit": 0,
+  "steps": 200,
+  "random_init": false,
+  "export_fixture": null
+ },
+ "train": {
+  "policyCE": 1.5397788336936464,
+  "marginalCE": 1.4062287782100922,
+  "valueMSE": 0.23539456534892955,
+  "marginHuber": 0.0803284356568722,
+  "auxLoss": 0.08292221753521169
+ },
+ "heldOutBefore": {
+  "policyCE": 1.6012042010271992,
+  "policyKL": 0.8365794634578204,
+  "marginalCE": 1.228531593172421,
+  "marginalKL": 0.463755961122184,
+  "valueMSE": 0.5089569753496314,
+  "valueSignAcc": 0.8200032185387834,
+  "endgameSignAcc": 0.9094131547853486,
+  "policyEntropy": 1.5743929611601901,
+  "calibration": [
+   {
+    "v": "[-1.0,-0.6)",
+    "meanZ": -0.9095890410958904,
+    "n": 2555
+   },
+   {
+    "v": "[-0.6,-0.2)",
+    "meanZ": -0.5532746823069403,
+    "n": 2046
+   },
+   {
+    "v": "[-0.2,0.2)",
+    "meanZ": -0.1023073574227253,
+    "n": 2297
+   },
+   {
+    "v": "[0.2,0.6)",
+    "meanZ": 0.4915653197332287,
+    "n": 2549
+   },
+   {
+    "v": "[0.6,1.0)",
+    "meanZ": 0.8967861557478368,
+    "n": 3236
+   }
+  ]
+ },
+ "heldOut": {
+  "policyCE": 1.6102186928694497,
+  "policyKL": 0.8455938730978404,
+  "marginalCE": 1.2508602659103318,
+  "marginalKL": 0.48608468671150395,
+  "valueMSE": 0.5183099790165724,
+  "valueSignAcc": 0.8078532346314773,
+  "endgameSignAcc": 0.9094131547853486,
+  "policyEntropy": 1.5623230097756335,
+  "calibration": [
+   {
+    "v": "[-1.0,-0.6)",
+    "meanZ": -0.8665785997357992,
+    "n": 3028
+   },
+   {
+    "v": "[-0.6,-0.2)",
+    "meanZ": -0.4200869145340415,
+    "n": 2071
+   },
+   {
+    "v": "[-0.2,0.2)",
+    "meanZ": 0.009062075215224286,
+    "n": 2207
+   },
+   {
+    "v": "[0.2,0.6)",
+    "meanZ": 0.48704663212435234,
+    "n": 2316
+   },
+   {
+    "v": "[0.6,1.0)",
+    "meanZ": 0.9180006533812479,
+    "n": 3061
+   }
+  ]
+ }
+}

@@ -1,118 +1,118 @@
 {
- "positions": 279145,
- "games": 2602,
+ "positions": 257152,
+ "games": 2600,
  "files": 652,
- "trainPositions": 265011,
- "heldOutPositions": 14134,
- "steps": 518,
- "seconds": 11.271346092224121,
+ "trainPositions": 244633,
+ "heldOutPositions": 12519,
+ "steps": 478,
+ "seconds": 8.036971092224121,
  "args": {
   "data": [
    "data/az/run4"
   ],
   "encoding": "data/az/run4/encoding.json",
   "window": 2600,
-  "out": "weights/az/run4/gen-002",
-  "init": "weights/az/run4/gen-001/model.json",
+  "out": "weights/az/run4/gen-015",
+  "init": "weights/az/run4/gen-014/model.json",
   "arch": "resnet",
   "width": 256,
   "blocks": 2,
   "hidden": "256,128",
   "epochs": 2,
   "batch": 1024,
-  "lr": 0.000712,
+  "lr": 0.00015,
   "wd": 0.0001,
   "margin_weight": 0.5,
   "aux_weight": 0.25,
   "margin_blend": 0.25,
   "q_weight": 0.2,
   "holdout": 0.05,
-  "seed": 3,
+  "seed": 16,
   "device": "mps",
-  "tag": "run4/gen-002",
+  "tag": "run4/gen-015",
   "overfit": 0,
   "steps": 200,
   "random_init": false,
   "export_fixture": null
  },
  "train": {
-  "policyCE": 1.7404532993541044,
-  "marginalCE": 1.7550664953157014,
-  "valueMSE": 0.12090942482737933,
-  "marginHuber": 0.08590303565941605,
-  "auxLoss": 0.08383519684567171
+  "policyCE": 1.515291914026788,
+  "marginalCE": 1.4610704310396885,
+  "valueMSE": 0.2588413506746292,
+  "marginHuber": 0.08143420327217021,
+  "auxLoss": 0.08168808085487243
  },
  "heldOutBefore": {
-  "policyCE": 1.8199131323271924,
-  "policyKL": 0.9983111903089553,
-  "marginalCE": 1.4211245135984558,
-  "marginalKL": 0.6177421860072924,
-  "valueMSE": 0.3421136929760462,
-  "valueSignAcc": 0.8860759493670886,
-  "endgameSignAcc": 0.9518027961736572,
-  "policyEntropy": 1.7338285080830524,
+  "policyCE": 1.536952654092822,
+  "policyKL": 0.782481332165396,
+  "marginalCE": 1.2412506439400919,
+  "marginalKL": 0.4484734745145594,
+  "valueMSE": 0.627905939417398,
+  "valueSignAcc": 0.7600225861095427,
+  "endgameSignAcc": 0.8953396524486572,
+  "policyEntropy": 1.532216550444418,
   "calibration": [
    {
     "v": "[-1.0,-0.6)",
-    "meanZ": -0.9117776797529775,
-    "n": 4534
+    "meanZ": -0.8047445255474452,
+    "n": 2192
    },
    {
     "v": "[-0.6,-0.2)",
-    "meanZ": -0.4673469387755102,
-    "n": 1960
+    "meanZ": -0.4120151371807001,
+    "n": 2114
    },
    {
     "v": "[-0.2,0.2)",
-    "meanZ": 0.18149253731343284,
-    "n": 1675
+    "meanZ": -0.006632852126414358,
+    "n": 2563
    },
    {
     "v": "[0.2,0.6)",
-    "meanZ": 0.673773987206823,
-    "n": 1876
+    "meanZ": 0.3541666666666667,
+    "n": 2544
    },
    {
     "v": "[0.6,1.0)",
-    "meanZ": 0.9276106627537295,
-    "n": 4089
+    "meanZ": 0.8544752092723761,
+    "n": 3106
    }
   ]
  },
  "heldOut": {
-  "policyCE": 1.799376066070817,
-  "policyKL": 0.9777741519310007,
-  "marginalCE": 1.4277333522188491,
-  "marginalKL": 0.6243510660917863,
-  "valueMSE": 0.47839696184317293,
-  "valueSignAcc": 0.8218860010486105,
-  "endgameSignAcc": 0.9146431199411332,
-  "policyEntropy": 1.7239860170695422,
+  "policyCE": 1.5470663201600354,
+  "policyKL": 0.7925949956655182,
+  "marginalCE": 1.2686904547349462,
+  "marginalKL": 0.47591329370654606,
+  "valueMSE": 0.6635555362099609,
+  "valueSignAcc": 0.7413083810599339,
+  "endgameSignAcc": 0.8744075829383886,
+  "policyEntropy": 1.4936577563752398,
   "calibration": [
    {
     "v": "[-1.0,-0.6)",
-    "meanZ": -0.885878227605993,
-    "n": 3137
+    "meanZ": -0.7749181094992981,
+    "n": 2137
    },
    {
     "v": "[-0.6,-0.2)",
-    "meanZ": -0.5871459694989106,
-    "n": 1836
+    "meanZ": -0.3392701998262381,
+    "n": 2302
    },
    {
     "v": "[-0.2,0.2)",
-    "meanZ": -0.23763501989766914,
-    "n": 1759
+    "meanZ": 0.008944543828264758,
+    "n": 2795
    },
    {
     "v": "[0.2,0.6)",
-    "meanZ": 0.19361984935755427,
-    "n": 2257
+    "meanZ": 0.3659751037344398,
+    "n": 2410
    },
    {
     "v": "[0.6,1.0)",
-    "meanZ": 0.8064139941690962,
-    "n": 5145
+    "meanZ": 0.8462608695652174,
+    "n": 2875
    }
   ]
  }
