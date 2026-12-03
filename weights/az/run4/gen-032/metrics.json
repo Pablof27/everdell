@@ -1,0 +1,119 @@
+{
+ "positions": 262630,
+ "games": 2600,
+ "files": 652,
+ "trainPositions": 249532,
+ "heldOutPositions": 13098,
+ "steps": 488,
+ "seconds": 8.100657939910889,
+ "args": {
+  "data": [
+   "data/az/run4"
+  ],
+  "encoding": "data/az/run4/encoding.json",
+  "window": 2600,
+  "out": "weights/az/run4/gen-032",
+  "init": "weights/az/run4/gen-031/model.json",
+  "arch": "resnet",
+  "width": 256,
+  "blocks": 2,
+  "hidden": "256,128",
+  "epochs": 2,
+  "batch": 1024,
+  "lr": 0.00024,
+  "wd": 0.0001,
+  "margin_weight": 0.5,
+  "aux_weight": 0.25,
+  "margin_blend": 0.25,
+  "q_weight": 0.2,
+  "holdout": 0.05,
+  "seed": 33,
+  "device": "mps",
+  "tag": "run4/gen-032",
+  "overfit": 0,
+  "steps": 200,
+  "random_init": false,
+  "export_fixture": null
+ },
+ "train": {
+  "policyCE": 1.3563151384393375,
+  "marginalCE": 1.3892416432499886,
+  "valueMSE": 0.27081899034480256,
+  "marginHuber": 0.07561667636036873,
+  "auxLoss": 0.0822981462503473
+ },
+ "heldOutBefore": {
+  "policyCE": 1.3584588083935085,
+  "policyKL": 0.6693956730117557,
+  "marginalCE": 1.1959047890879626,
+  "marginalKL": 0.39074782155042775,
+  "valueMSE": 0.5898768118746064,
+  "valueSignAcc": 0.7649479544904382,
+  "endgameSignAcc": 0.9051758198340577,
+  "policyEntropy": 1.3686603714663341,
+  "calibration": [
+   {
+    "v": "[-1.0,-0.6)",
+    "meanZ": -0.859,
+    "n": 2000
+   },
+   {
+    "v": "[-0.6,-0.2)",
+    "meanZ": -0.40528270738753613,
+    "n": 2423
+   },
+   {
+    "v": "[-0.2,0.2)",
+    "meanZ": 0.01103489412466448,
+    "n": 3353
+   },
+   {
+    "v": "[0.2,0.6)",
+    "meanZ": 0.46451355661881977,
+    "n": 2508
+   },
+   {
+    "v": "[0.6,1.0)",
+    "meanZ": 0.8610518834399431,
+    "n": 2814
+   }
+  ]
+ },
+ "heldOut": {
+  "policyCE": 1.3708295563418031,
+  "policyKL": 0.6817664690950316,
+  "marginalCE": 1.2391987478806197,
+  "marginalKL": 0.434041780343085,
+  "valueMSE": 0.6237162812681922,
+  "valueSignAcc": 0.746873234890664,
+  "endgameSignAcc": 0.887001185302252,
+  "policyEntropy": 1.353359249988234,
+  "calibration": [
+   {
+    "v": "[-1.0,-0.6)",
+    "meanZ": -0.8038740920096852,
+    "n": 2065
+   },
+   {
+    "v": "[-0.6,-0.2)",
+    "meanZ": -0.32995352767215885,
+    "n": 2367
+   },
+   {
+    "v": "[-0.2,0.2)",
+    "meanZ": -0.013085818624467437,
+    "n": 3286
+   },
+   {
+    "v": "[0.2,0.6)",
+    "meanZ": 0.4033962264150943,
+    "n": 2650
+   },
+   {
+    "v": "[0.6,1.0)",
+    "meanZ": 0.8571428571428571,
+    "n": 2730
+   }
+  ]
+ }
+}

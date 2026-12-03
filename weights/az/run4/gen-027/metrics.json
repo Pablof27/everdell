@@ -1,0 +1,119 @@
+{
+ "positions": 263312,
+ "games": 2600,
+ "files": 652,
+ "trainPositions": 250167,
+ "heldOutPositions": 13145,
+ "steps": 490,
+ "seconds": 8.14819884300232,
+ "args": {
+  "data": [
+   "data/az/run4"
+  ],
+  "encoding": "data/az/run4/encoding.json",
+  "window": 2600,
+  "out": "weights/az/run4/gen-027",
+  "init": "weights/az/run4/gen-026/model.json",
+  "arch": "resnet",
+  "width": 256,
+  "blocks": 2,
+  "hidden": "256,128",
+  "epochs": 2,
+  "batch": 1024,
+  "lr": 0.000162,
+  "wd": 0.0001,
+  "margin_weight": 0.5,
+  "aux_weight": 0.25,
+  "margin_blend": 0.25,
+  "q_weight": 0.2,
+  "holdout": 0.05,
+  "seed": 28,
+  "device": "mps",
+  "tag": "run4/gen-027",
+  "overfit": 0,
+  "steps": 200,
+  "random_init": false,
+  "export_fixture": null
+ },
+ "train": {
+  "policyCE": 1.410582970599739,
+  "marginalCE": 1.43562236610724,
+  "valueMSE": 0.2661207312223863,
+  "marginHuber": 0.07689742272605701,
+  "auxLoss": 0.0841254900608744
+ },
+ "heldOutBefore": {
+  "policyCE": 1.4304949749530953,
+  "policyKL": 0.7190538428184189,
+  "marginalCE": 1.2339499117148043,
+  "marginalKL": 0.40642614316458653,
+  "valueMSE": 0.5583917326870959,
+  "valueSignAcc": 0.7843560242889102,
+  "endgameSignAcc": 0.906703253626029,
+  "policyEntropy": 1.412625475786346,
+  "calibration": [
+   {
+    "v": "[-1.0,-0.6)",
+    "meanZ": -0.8679854662898667,
+    "n": 2477
+   },
+   {
+    "v": "[-0.6,-0.2)",
+    "meanZ": -0.4217791411042945,
+    "n": 2608
+   },
+   {
+    "v": "[-0.2,0.2)",
+    "meanZ": 0.028864059590316574,
+    "n": 3222
+   },
+   {
+    "v": "[0.2,0.6)",
+    "meanZ": 0.5226086956521739,
+    "n": 2300
+   },
+   {
+    "v": "[0.6,1.0)",
+    "meanZ": 0.9105594956658787,
+    "n": 2538
+   }
+  ]
+ },
+ "heldOut": {
+  "policyCE": 1.4393756774359465,
+  "policyKL": 0.7279344628999315,
+  "marginalCE": 1.237872990694913,
+  "marginalKL": 0.4103491258139562,
+  "valueMSE": 0.5718750023216111,
+  "valueSignAcc": 0.7774049217002237,
+  "endgameSignAcc": 0.8953351626813014,
+  "policyEntropy": 1.4240573207397766,
+  "calibration": [
+   {
+    "v": "[-1.0,-0.6)",
+    "meanZ": -0.8429447852760736,
+    "n": 2445
+   },
+   {
+    "v": "[-0.6,-0.2)",
+    "meanZ": -0.42303349642453897,
+    "n": 2657
+   },
+   {
+    "v": "[-0.2,0.2)",
+    "meanZ": 0.038028597505324,
+    "n": 3287
+   },
+   {
+    "v": "[0.2,0.6)",
+    "meanZ": 0.502262443438914,
+    "n": 2210
+   },
+   {
+    "v": "[0.6,1.0)",
+    "meanZ": 0.9057344854673999,
+    "n": 2546
+   }
+  ]
+ }
+}
